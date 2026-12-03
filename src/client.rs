@@ -947,8 +947,6 @@ pub struct Signals<'a> {
 
 impl Signals<'_> {
     /// `GET /v1/signals` — live clusters, entries and exits.
-    ///
-    /// Smart money is unavailable on Ethereum.
     pub async fn list(
         &self,
         chain: Chain,

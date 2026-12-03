@@ -73,7 +73,7 @@
 //! | Solana | `Chain::Solana` | SOL | Kol, Smart, Whale |
 //! | BNB Chain | `Chain::Bnb` | BNB | Kol, Smart |
 //! | Base | `Chain::Base` | ETH | Kol, Smart |
-//! | Ethereum | `Chain::Eth` | ETH | Kol |
+//! | Ethereum | `Chain::Eth` | ETH | Kol, Smart |
 //! | Robinhood Chain | `Chain::Rh` | ETH | Kol, Smart |
 //!
 //! Impossible combinations are rejected before a request goes out, so a mistake
@@ -211,7 +211,7 @@ mod tests {
         assert!(!Chain::Eth.supports(WalletType::Whale));
         assert!(!Chain::Base.supports(WalletType::Whale));
         assert!(Chain::Rh.supports(WalletType::Smart));
-        assert_eq!(Chain::Eth.wallet_types().len(), 1);
+        assert_eq!(Chain::Eth.wallet_types().len(), 2);
         assert_eq!(Chain::Solana.currency(), "SOL");
         assert_eq!(Chain::Rh.currency(), "ETH");
         assert!(Chain::Solana.has_rest_marketcap());

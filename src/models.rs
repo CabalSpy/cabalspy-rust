@@ -52,8 +52,7 @@ impl Chain {
     pub fn wallet_types(self) -> &'static [WalletType] {
         match self {
             Chain::Solana => &[WalletType::Kol, WalletType::Smart, WalletType::Whale],
-            Chain::Bnb | Chain::Base | Chain::Rh => &[WalletType::Kol, WalletType::Smart],
-            Chain::Eth => &[WalletType::Kol],
+            Chain::Bnb | Chain::Base | Chain::Eth | Chain::Rh => &[WalletType::Kol, WalletType::Smart],
         }
     }
 
