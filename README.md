@@ -1,6 +1,6 @@
 # CabalSpy Rust SDK — KOL and smart money wallet tracking API
 
-Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, Base, BNB Chain, Ethereum and Robinhood Chain**.
+Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, Base, BNB Chain, Ethereum, Robinhood Chain and Elysium**.
 
 Track what Key Opinion Leaders, smart money wallets and whales are actually buying — with PnL, holder data, cluster signals, bundle detection and our curated calls.
 
@@ -78,6 +78,7 @@ For realtime data, get a free test key (1,000 requests per month) at
 | Base | `Chain::Base` | ETH | Kol, Smart |
 | Ethereum | `Chain::Eth` | ETH | Kol, Smart |
 | Robinhood Chain | `Chain::Rh` | ETH | Kol, Smart |
+| Elysium | `Chain::Elysium` | HYPE | Kol, Smart |
 
 Impossible combinations are rejected before a request goes out, so a mistake costs no credits:
 

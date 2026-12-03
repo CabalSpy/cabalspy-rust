@@ -75,6 +75,7 @@
 //! | Base | `Chain::Base` | ETH | Kol, Smart |
 //! | Ethereum | `Chain::Eth` | ETH | Kol, Smart |
 //! | Robinhood Chain | `Chain::Rh` | ETH | Kol, Smart |
+//! | Elysium | `Chain::Elysium` | HYPE | Kol, Smart |
 //!
 //! Impossible combinations are rejected before a request goes out, so a mistake
 //! costs no credits:
@@ -221,6 +222,9 @@ mod tests {
     #[test]
     fn enums_serialize_to_the_wire_format() {
         assert_eq!(Chain::Rh.as_str(), "rh");
+        assert_eq!(Chain::Elysium.as_str(), "elysium");
+        assert_eq!(Chain::Elysium.currency(), "HYPE");
+        assert!(Chain::Elysium.supports(WalletType::Smart));
         assert_eq!(Period::D30.as_str(), "30d");
         assert_eq!(AnalyticsMode::TopPerformers.as_str(), "top_performers");
         assert_eq!(SignalMode::Cluster.as_str(), "cluster");

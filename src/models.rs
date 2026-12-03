@@ -32,10 +32,12 @@ pub enum Chain {
     Eth,
     /// Robinhood Chain, Robinhood's Ethereum L2 on the Arbitrum Orbit stack.
     Rh,
+    /// Elysium, the Hyperliquid L2 (EVM, gas token HYPE).
+    Elysium,
 }
 
 /// Every chain this crate knows about.
-pub const CHAINS: [Chain; 5] = [Chain::Solana, Chain::Bnb, Chain::Base, Chain::Eth, Chain::Rh];
+pub const CHAINS: [Chain; 6] = [Chain::Solana, Chain::Bnb, Chain::Base, Chain::Eth, Chain::Rh, Chain::Elysium];
 
 impl Chain {
     pub fn as_str(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Chain {
             Chain::Base => "base",
             Chain::Eth => "eth",
             Chain::Rh => "rh",
+            Chain::Elysium => "elysium",
         }
     }
 
@@ -52,7 +55,7 @@ impl Chain {
     pub fn wallet_types(self) -> &'static [WalletType] {
         match self {
             Chain::Solana => &[WalletType::Kol, WalletType::Smart, WalletType::Whale],
-            Chain::Bnb | Chain::Base | Chain::Eth | Chain::Rh => &[WalletType::Kol, WalletType::Smart],
+            Chain::Bnb | Chain::Base | Chain::Eth | Chain::Rh | Chain::Elysium => &[WalletType::Kol, WalletType::Smart],
         }
     }
 
@@ -67,6 +70,7 @@ impl Chain {
             Chain::Solana => "SOL",
             Chain::Bnb => "BNB",
             Chain::Base | Chain::Eth | Chain::Rh => "ETH",
+            Chain::Elysium => "HYPE",
         }
     }
 
