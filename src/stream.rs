@@ -1,0 +1,161 @@
+//! Websocket subscription messages.
+//!
+//! The crate does not open the socket itself; connect to
+//! [`crate::CabalSpy::websocket_url`] with the client of your choice (for
+//! example `tokio-tungstenite`), send the JSON built here as a text frame, and
+//! read events with [`crate::DeployerStreamMessage::parse`].
+
+use serde_json::{json, Value};
+
+use crate::client::{check_deployer_chain, check_min_tier};
+use crate::error::{Error, Result};
+use crate::models::{Chain, DeployerEvent, DeployerTier};
+
+/// Most deployer wallets one subscription can watch.
+pub const DEPLOYER_STREAM_MAX_WALLETS: usize = 500;
+
+/// A subscription to the deployer stream: token launches and migrations with
+/// the deployer's tier and record, live.
+///
+/// One subscription per channel: subscribing to the same channel again
+/// replaces its filters. Each delivered event costs 1 credit, so filter to what
+/// you use.
+///
+/// ```
+/// use cabalspy::{Chain, DeployerEvent, DeployerSubscription, DeployerTier};
+///
+/// let sub = DeployerSubscription {
+///     chain: Some(Chain::Solana),
+///     events: vec![DeployerEvent::Migration],
+///     min_tier: Some(DeployerTier::Good),
+///     ..Default::default()
+/// };
+/// let frame = sub.subscribe_message().unwrap().to_string();
+/// assert!(frame.contains(r#""channel":"deployer.solana""#));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct DeployerSubscription {
+    /// `None` subscribes to `deployer.*`, every chain.
+    pub chain: Option<Chain>,
+    /// Empty for launches and migrations.
+    pub events: Vec<DeployerEvent>,
+    /// Only deployers at this tier or better. `None` for everyone.
+    pub min_tier: Option<DeployerTier>,
+    /// A watch list of deployer wallets, at most 500. Empty for every deployer.
+    pub deployers: Vec<String>,
+    /// Also send migrations of tokens bonded the moment they launched
+    /// (launchpads without a curve, common on Base). Server default false.
+    pub include_instant: Option<bool>,
+}
+
+impl DeployerSubscription {
+    /// `deployer.<chain>`, or `deployer.*` when no chain is set.
+    pub fn channel(&self) -> String {
+        match self.chain {
+            Some(chain) => format!("deployer.{}", chain.as_str()),
+            None => "deployer.*".to_string(),
+        }
+    }
+
+    /// The `subscribe` frame. Fails before anything is sent for a chain without
+    /// deployer data, more than 500 wallets, or `Unrated` as the minimum tier.
+    pub fn subscribe_message(&self) -> Result<Value> {
+        if let Some(chain) = self.chain {
+            check_deployer_chain(chain)?;
+        }
+        check_min_tier(self.min_tier)?;
+        if self.deployers.len() > DEPLOYER_STREAM_MAX_WALLETS {
+            return Err(Error::InvalidRequest {
+                message: format!(
+                    "at most {DEPLOYER_STREAM_MAX_WALLETS} deployers per subscription, received {}",
+                    self.deployers.len()
+                ),
+            });
+        }
+
+        let mut message = json!({ "op": "subscribe", "channel": self.channel() });
+        if !self.events.is_empty() {
+            let events: Vec<&str> = self.events.iter().map(|e| e.as_str()).collect();
+            message["events"] = json!(events);
+        }
+        if let Some(tier) = self.min_tier {
+            message["min_tier"] = json!(tier.as_str());
+        }
+        if !self.deployers.is_empty() {
+            message["deployers"] = json!(self.deployers);
+        }
+        if let Some(include_instant) = self.include_instant {
+            message["include_instant"] = json!(include_instant);
+        }
+        Ok(message)
+    }
+
+    /// The `unsubscribe` frame for this subscription's channel.
+    pub fn unsubscribe_message(&self) -> Value {
+        json!({ "op": "unsubscribe", "channel": self.channel() })
+    }
+
+    /// Asks the gateway to list your deployer subscriptions.
+    pub fn list_message() -> Value {
+        json!({ "op": "subscriptions", "stream": "deployer" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_on_every_chain_is_a_bare_subscribe() {
+        let message = DeployerSubscription::default().subscribe_message().unwrap();
+        assert_eq!(message, json!({ "op": "subscribe", "channel": "deployer.*" }));
+    }
+
+    #[test]
+    fn filters_are_sent_as_the_gateway_expects() {
+        let sub = DeployerSubscription {
+            chain: Some(Chain::Bnb),
+            events: vec![DeployerEvent::Launch, DeployerEvent::Migration],
+            min_tier: Some(DeployerTier::Elite),
+            deployers: vec!["0xfdcad9c77dea8361a4a4c4f0e394c98fabe30a93".to_string()],
+            include_instant: Some(true),
+        };
+        assert_eq!(
+            sub.subscribe_message().unwrap(),
+            json!({
+                "op": "subscribe",
+                "channel": "deployer.bnb",
+                "events": ["launch", "migration"],
+                "min_tier": "elite",
+                "deployers": ["0xfdcad9c77dea8361a4a4c4f0e394c98fabe30a93"],
+                "include_instant": true
+            })
+        );
+        assert_eq!(
+            sub.unsubscribe_message(),
+            json!({ "op": "unsubscribe", "channel": "deployer.bnb" })
+        );
+        assert_eq!(DeployerSubscription::list_message()["stream"], "deployer");
+    }
+
+    #[test]
+    fn impossible_subscriptions_are_rejected_locally() {
+        let elysium = DeployerSubscription {
+            chain: Some(Chain::Elysium),
+            ..Default::default()
+        };
+        assert!(matches!(elysium.subscribe_message(), Err(Error::InvalidRequest { .. })));
+
+        let unrated = DeployerSubscription {
+            min_tier: Some(DeployerTier::Unrated),
+            ..Default::default()
+        };
+        assert!(unrated.subscribe_message().is_err());
+
+        let too_many = DeployerSubscription {
+            deployers: vec!["w".to_string(); DEPLOYER_STREAM_MAX_WALLETS + 1],
+            ..Default::default()
+        };
+        assert!(too_many.subscribe_message().is_err());
+    }
+}

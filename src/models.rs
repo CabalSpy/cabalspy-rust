@@ -81,7 +81,16 @@ impl Chain {
     pub fn has_rest_marketcap(self) -> bool {
         matches!(self, Chain::Solana)
     }
+
+    /// Whether the deployer endpoints and the deployer stream cover this chain.
+    /// True for Solana, BNB Chain, Base, Ethereum and Robinhood Chain.
+    pub fn has_deployers(self) -> bool {
+        DEPLOYER_CHAINS.contains(&self)
+    }
 }
+
+/// The chains the deployer endpoints and the deployer stream cover.
+pub const DEPLOYER_CHAINS: [Chain; 5] = [Chain::Solana, Chain::Bnb, Chain::Base, Chain::Eth, Chain::Rh];
 
 impl fmt::Display for Chain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1147,6 +1156,1070 @@ pub struct CallStatsResponse {
     pub chains: HashMap<String, CallStatsBlock>,
     #[serde(default)]
     pub best_calls: Vec<BestCall>,
+}
+
+// ── deployers ────────────────────────────────────────────────────────────────
+//
+// Timestamps on the deployer endpoints are ISO 8601 with a `Z`, unlike the rest
+// of `data`. [`crate::parse_api_timestamp`] reads both.
+
+/// Reads a value that may be `null`, missing or of a shape this crate does not
+/// know (for example a tier added later) as `None` instead of failing.
+fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Reads a count that may arrive as `3`, `3.0` or `null`.
+fn lenient_i64<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))))
+}
+
+/// A deployer's tier, from the tokens they launched on a launchpad.
+///
+/// Ordered best first. See
+/// <https://docs.cabalspy.xyz/deployer-profile#deployer-tiers> for the rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeployerTier {
+    /// 5 or more migrated, bond rate and recent bond rate both at least 40%.
+    Elite,
+    /// 3 or more migrated, both rates at least 20%.
+    Good,
+    /// At least 1 migrated out of 3 or more, bond rate at least 5%.
+    Moderate,
+    /// Migrated, but fewer than 3 launches so far.
+    Rising,
+    /// 3 or more launches, none of the above.
+    Cold,
+    /// Fewer than 3 launches, none migrated yet.
+    New,
+    /// No launchpad launches. Not accepted as a `min_tier` filter.
+    Unrated,
+}
+
+impl DeployerTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployerTier::Elite => "elite",
+            DeployerTier::Good => "good",
+            DeployerTier::Moderate => "moderate",
+            DeployerTier::Rising => "rising",
+            DeployerTier::Cold => "cold",
+            DeployerTier::New => "new",
+            DeployerTier::Unrated => "unrated",
+        }
+    }
+}
+
+impl fmt::Display for DeployerTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Filter for [`crate::Deployers::tokens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployerTokenStatus {
+    All,
+    /// Completed the curve and moved to a DEX pool.
+    Migrated,
+    /// Still on the launchpad curve.
+    Bonding,
+    /// The launchpad reported a bond the pool data does not confirm yet.
+    Unconfirmed,
+    /// Created directly on a DEX, there is no curve.
+    NoLaunchpad,
+}
+
+impl DeployerTokenStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployerTokenStatus::All => "all",
+            DeployerTokenStatus::Migrated => "migrated",
+            DeployerTokenStatus::Bonding => "bonding",
+            DeployerTokenStatus::Unconfirmed => "unconfirmed",
+            DeployerTokenStatus::NoLaunchpad => "no_launchpad",
+        }
+    }
+}
+
+impl fmt::Display for DeployerTokenStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An event type on [`crate::Deployers::activity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployerActivityType {
+    Launch,
+    Migration,
+    DevBuy,
+    DevSell,
+    DevTransferIn,
+    DevTransferOut,
+    FeeClaim,
+}
+
+impl DeployerActivityType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployerActivityType::Launch => "launch",
+            DeployerActivityType::Migration => "migration",
+            DeployerActivityType::DevBuy => "dev_buy",
+            DeployerActivityType::DevSell => "dev_sell",
+            DeployerActivityType::DevTransferIn => "dev_transfer_in",
+            DeployerActivityType::DevTransferOut => "dev_transfer_out",
+            DeployerActivityType::FeeClaim => "fee_claim",
+        }
+    }
+}
+
+impl fmt::Display for DeployerActivityType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Ranking of [`crate::Deployers::leaderboard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployerSort {
+    /// Tier, then migrations. The server default.
+    Tier,
+    Migrated,
+    BondRate,
+    Recent,
+}
+
+impl DeployerSort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployerSort::Tier => "tier",
+            DeployerSort::Migrated => "migrated",
+            DeployerSort::BondRate => "bond_rate",
+            DeployerSort::Recent => "recent",
+        }
+    }
+}
+
+impl fmt::Display for DeployerSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Window of [`crate::Deployers::leaderboard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeployerPeriod {
+    #[serde(rename = "7d")]
+    D7,
+    /// The server default.
+    #[serde(rename = "30d")]
+    D30,
+    #[serde(rename = "90d")]
+    D90,
+    #[serde(rename = "all")]
+    All,
+}
+
+impl DeployerPeriod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployerPeriod::D7 => "7d",
+            DeployerPeriod::D30 => "30d",
+            DeployerPeriod::D90 => "90d",
+            DeployerPeriod::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for DeployerPeriod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A launch or a migration, on the deployer feed and the deployer stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeployerEvent {
+    /// A new token was created on a launchpad.
+    Launch,
+    /// A token completed its bonding curve and moved to a DEX pool.
+    Migration,
+}
+
+impl DeployerEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployerEvent::Launch => "launch",
+            DeployerEvent::Migration => "migration",
+        }
+    }
+}
+
+impl fmt::Display for DeployerEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A deployer's public identity. `profile_type` is `"deployer"`, which is why
+/// this is not a [`WalletProfile`].
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerIdentity {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub twitter: Option<String>,
+    #[serde(default)]
+    pub telegram: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default, rename = "type")]
+    pub profile_type: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `quality` on the deployer profile.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerQuality {
+    #[serde(default, deserialize_with = "lenient")]
+    pub tier: Option<DeployerTier>,
+    /// `high` from 20 counted launches, `medium` from 5, otherwise `low`.
+    #[serde(default)]
+    pub confidence: Option<String>,
+    /// Plain reasons behind the tier, for example `"16 of 35 launchpad tokens migrated"`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct LaunchpadCount {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerLaunchStats {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub total_launches: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub launches_24h: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub launches_7d: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub launches_30d: Option<i64>,
+    #[serde(default)]
+    pub first_launch_at: Option<String>,
+    #[serde(default)]
+    pub last_launch_at: Option<String>,
+    #[serde(default)]
+    pub avg_days_between_launches: Option<f64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub launchpads: Vec<LaunchpadCount>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerStreak {
+    /// `migrated` or `not_migrated`.
+    #[serde(default, rename = "type")]
+    pub streak_type: Option<String>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub count: Option<i64>,
+}
+
+/// Bond statistics over launchpad launches. Instant bonds (launchpads without
+/// a curve) are not counted, they appear as `instant_bond_count`.
+///
+/// The leaderboard fills a subset of these fields.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerBondingStats {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub launchpad_launches: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub migrated_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub bonding_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub unconfirmed_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub instant_bond_count: Option<i64>,
+    #[serde(default)]
+    pub bond_rate_pct: Option<f64>,
+    /// Over the last 10 launchpad launches.
+    #[serde(default)]
+    pub recent_bond_rate_pct: Option<f64>,
+    /// Newest first, for example `migrated`, `not_migrated`, `bonding`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub recent_outcomes: Vec<String>,
+    #[serde(default)]
+    pub current_streak: Option<DeployerStreak>,
+    /// `improving`, `stable` or `declining`; `None` with too little history.
+    #[serde(default)]
+    pub trend: Option<String>,
+    #[serde(default)]
+    pub fastest_bond_minutes: Option<f64>,
+    #[serde(default)]
+    pub median_time_to_bond_minutes: Option<f64>,
+    #[serde(default)]
+    pub avg_time_to_bond_minutes: Option<f64>,
+    #[serde(default)]
+    pub last_bond_at: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerBestToken {
+    #[serde(default)]
+    pub mint: Option<String>,
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    #[serde(default)]
+    pub ath_market_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub ath_at: Option<String>,
+}
+
+/// All-time-high market caps of a deployer's tokens.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerPerformance {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub tokens_covered: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub reached_100k: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub reached_1m: Option<i64>,
+    #[serde(default)]
+    pub median_ath_market_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub avg_ath_market_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub best_token: Option<DeployerBestToken>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub traded_24h_count: Option<i64>,
+    #[serde(default)]
+    pub total_volume_24h_usd: Option<f64>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// How the dev trades their own tokens.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerTradingStats {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub tokens_traded: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub buy_txn: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub sell_txn: Option<i64>,
+    #[serde(default)]
+    pub total_buy: Option<f64>,
+    #[serde(default)]
+    pub total_buy_usd: Option<f64>,
+    #[serde(default)]
+    pub total_sell: Option<f64>,
+    #[serde(default)]
+    pub total_sell_usd: Option<f64>,
+    #[serde(default)]
+    pub realized_pnl: Option<f64>,
+    #[serde(default)]
+    pub realized_pnl_usd: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub closed_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub win_count: Option<i64>,
+    #[serde(default)]
+    pub win_rate_percentage: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub fully_sold_count: Option<i64>,
+    #[serde(default)]
+    pub median_time_to_full_exit_minutes: Option<f64>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerCreatorFees {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub claims_count: Option<i64>,
+    /// In the chain's native currency.
+    #[serde(default)]
+    pub total_claimed: Option<f64>,
+    #[serde(default)]
+    pub total_claimed_usd: Option<f64>,
+    #[serde(default)]
+    pub last_claim_at: Option<String>,
+    /// False when the deployer has more tokens than fees were read for.
+    #[serde(default)]
+    pub complete: Option<bool>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// The first funding transfer into the deployer wallet.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerFunding {
+    #[serde(default)]
+    pub from: Option<String>,
+    /// When known, for example an exchange hot wallet.
+    #[serde(default)]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    pub amount: Option<f64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub funded_at: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerTopToken {
+    #[serde(default)]
+    pub mint: Option<String>,
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub kol_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub smart_count: Option<i64>,
+    #[serde(default)]
+    pub total_buy_usd: Option<f64>,
+}
+
+/// KOL and Smart Money wallets that bought a deployer's tokens.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerTrackedWallets {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub kol_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub smart_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub tokens_bought: Option<i64>,
+    #[serde(default)]
+    pub tokens_bought_pct: Option<f64>,
+    #[serde(default)]
+    pub total_buy: Option<f64>,
+    #[serde(default)]
+    pub total_buy_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub top_tokens: Vec<DeployerTopToken>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `data` of `GET /v1/deployers/profile`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerProfile {
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default)]
+    pub profile: Option<DeployerIdentity>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub trading_platform: Option<String>,
+    #[serde(default)]
+    pub quality: DeployerQuality,
+    #[serde(default)]
+    pub launch_stats: Option<DeployerLaunchStats>,
+    #[serde(default)]
+    pub bonding_stats: Option<DeployerBondingStats>,
+    #[serde(default)]
+    pub performance: Option<DeployerPerformance>,
+    #[serde(default)]
+    pub trading_stats: Option<DeployerTradingStats>,
+    #[serde(default)]
+    pub creator_fees: Option<DeployerCreatorFees>,
+    #[serde(default)]
+    pub funding: Option<DeployerFunding>,
+    #[serde(default)]
+    pub tracked_wallets: Option<DeployerTrackedWallets>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Bonding status of a token.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TokenBonding {
+    /// `bonding`, `migrated`, `unconfirmed` or `no_launchpad`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// 0 to 100.
+    #[serde(default)]
+    pub progress: Option<f64>,
+    #[serde(default)]
+    pub bonded_at: Option<String>,
+    #[serde(default)]
+    pub time_to_bond_minutes: Option<f64>,
+    /// Bonded the moment it launched (launchpad without a curve).
+    #[serde(default)]
+    pub instant: Option<bool>,
+    /// `launchpad_milestone` or `pool_migration`.
+    #[serde(default)]
+    pub method: Option<String>,
+    /// The migration was seen as it happened.
+    #[serde(default)]
+    pub detected_live: Option<bool>,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub pool_address: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TokenSocials {
+    #[serde(default)]
+    pub twitter: Option<String>,
+    #[serde(default)]
+    pub telegram: Option<String>,
+    #[serde(default)]
+    pub website: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Market data of a deployer's token. Right after a migration the values can
+/// be `None` until the first pool trades come in.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerTokenMarket {
+    #[serde(default)]
+    pub price: Option<f64>,
+    #[serde(default)]
+    pub price_usd: Option<f64>,
+    #[serde(default)]
+    pub market_cap: Option<f64>,
+    #[serde(default)]
+    pub market_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub market_cap_currency: Option<String>,
+    #[serde(default)]
+    pub ath_market_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub ath_at: Option<String>,
+    #[serde(default)]
+    pub drawdown_from_ath_pct: Option<f64>,
+    #[serde(default)]
+    pub liquidity_usd: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub holders_count: Option<i64>,
+    #[serde(default)]
+    pub volume_24h_usd: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub buy_txn_24h: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub sell_txn_24h: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub traders_24h: Option<i64>,
+    #[serde(default)]
+    pub price_change_1h_pct: Option<f64>,
+    #[serde(default)]
+    pub price_change_24h_pct: Option<f64>,
+    #[serde(default)]
+    pub total_fees_usd: Option<f64>,
+    #[serde(default)]
+    pub last_trade_at: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Share of the supply held by the top 10, the dev, insiders, bundlers and snipers.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TokenDistribution {
+    #[serde(default)]
+    pub top10_pct: Option<f64>,
+    #[serde(default)]
+    pub dev_pct: Option<f64>,
+    #[serde(default)]
+    pub insiders_pct: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub insiders_count: Option<i64>,
+    #[serde(default)]
+    pub bundlers_pct: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub bundlers_count: Option<i64>,
+    #[serde(default)]
+    pub snipers_pct: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub snipers_count: Option<i64>,
+    #[serde(default)]
+    pub launch_top10_pct: Option<f64>,
+    #[serde(default)]
+    pub launch_dev_pct: Option<f64>,
+    #[serde(default)]
+    pub launch_bundlers_pct: Option<f64>,
+    #[serde(default)]
+    pub launch_snipers_pct: Option<f64>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Security flags. Fields a chain does not have are `None`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TokenSecurity {
+    #[serde(default)]
+    pub mint_authority_revoked: Option<bool>,
+    #[serde(default)]
+    pub freezable: Option<bool>,
+    #[serde(default)]
+    pub transfer_pausable: Option<bool>,
+    #[serde(default)]
+    pub buy_tax_pct: Option<f64>,
+    #[serde(default)]
+    pub sell_tax_pct: Option<f64>,
+    /// Paid DexScreener profile.
+    #[serde(default)]
+    pub dexscreener_paid: Option<bool>,
+    /// How often the token's Twitter handle was used by other tokens.
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub twitter_reuse_count: Option<i64>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// The dev's own trades in one token.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerPosition {
+    #[serde(default)]
+    pub invested: Option<f64>,
+    #[serde(default)]
+    pub invested_usd: Option<f64>,
+    #[serde(default)]
+    pub sold_value: Option<f64>,
+    #[serde(default)]
+    pub sold_value_usd: Option<f64>,
+    #[serde(default)]
+    pub realized_pnl: Option<f64>,
+    #[serde(default)]
+    pub realized_pnl_usd: Option<f64>,
+    #[serde(default)]
+    pub unrealized_pnl_usd: Option<f64>,
+    #[serde(default)]
+    pub bought_tokens: Option<f64>,
+    #[serde(default)]
+    pub sold_tokens: Option<f64>,
+    #[serde(default)]
+    pub held: Option<f64>,
+    #[serde(default)]
+    pub held_usd: Option<f64>,
+    #[serde(default)]
+    pub bag_pct: Option<f64>,
+    #[serde(default)]
+    pub supply_pct: Option<f64>,
+    #[serde(default)]
+    pub sold_all: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub buy_txn: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub sell_txn: Option<i64>,
+    #[serde(default)]
+    pub first_trade_at: Option<String>,
+    #[serde(default)]
+    pub last_trade_at: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// The first tracked wallet that bought a token.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FirstBuyer {
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, rename = "type", deserialize_with = "lenient")]
+    pub wallet_type: Option<WalletType>,
+}
+
+/// KOL and Smart Money buys and sells on one token.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TokenTrackedWallets {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub kol_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub smart_count: Option<i64>,
+    #[serde(default)]
+    pub total_buy: Option<f64>,
+    #[serde(default)]
+    pub total_buy_usd: Option<f64>,
+    #[serde(default)]
+    pub total_sell: Option<f64>,
+    #[serde(default)]
+    pub total_sell_usd: Option<f64>,
+    #[serde(default)]
+    pub first_buy_at: Option<String>,
+    #[serde(default)]
+    pub first_buyer: Option<FirstBuyer>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// A token created by a deployer.
+///
+/// The feed and the stream fill fewer blocks than `deployers/tokens`; anything
+/// not sent is `None`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerToken {
+    #[serde(default)]
+    pub mint: Option<String>,
+    #[serde(default)]
+    pub token_name: Option<String>,
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    /// For example `pumpfun`, `letsbonk`, `fourmeme`, `meteora-dbc`.
+    #[serde(default)]
+    pub launchpad: Option<String>,
+    #[serde(default)]
+    pub launchpad_url: Option<String>,
+    #[serde(default)]
+    pub launched_at: Option<String>,
+    #[serde(default)]
+    pub token_supply: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub token_decimals: Option<i64>,
+    #[serde(default)]
+    pub socials: Option<TokenSocials>,
+    #[serde(default)]
+    pub bonding: Option<TokenBonding>,
+    #[serde(default)]
+    pub market: Option<DeployerTokenMarket>,
+    #[serde(default)]
+    pub distribution: Option<TokenDistribution>,
+    #[serde(default)]
+    pub security: Option<TokenSecurity>,
+    #[serde(default)]
+    pub deployer_position: Option<DeployerPosition>,
+    #[serde(default)]
+    pub tracked_wallets: Option<TokenTrackedWallets>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `data` of `GET /v1/deployers/tokens`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerTokensResponse {
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tokens: Vec<DeployerToken>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// One event on a deployer's timeline.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerActivityEvent {
+    /// `None` for an event type this crate does not know yet.
+    #[serde(default, rename = "type", deserialize_with = "lenient")]
+    pub event_type: Option<DeployerActivityType>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub mint: Option<String>,
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    /// Native value of a trade or fee claim. `None` for transfers.
+    #[serde(default)]
+    pub value: Option<f64>,
+    #[serde(default)]
+    pub value_usd: Option<f64>,
+    #[serde(default)]
+    pub token_amount: Option<f64>,
+    #[serde(default)]
+    pub supply_pct: Option<f64>,
+    /// The other wallet of a transfer.
+    #[serde(default)]
+    pub counterparty: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Migrations only: the token was bonded the moment it launched.
+    #[serde(default)]
+    pub instant: Option<bool>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Which tokens dev trades, transfers and fee claims were read for.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DevTradesScope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tokens_read: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `data` of `GET /v1/deployers/activity`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerActivityResponse {
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub dev_trades_scope: Option<DevTradesScope>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub events: Vec<DeployerActivityEvent>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// The short deployer card on the token deployer lookup, the feed and the stream.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerCard {
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default)]
+    pub profile: Option<DeployerIdentity>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub tier: Option<DeployerTier>,
+    #[serde(default)]
+    pub tier_confidence: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub quality_reasons: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub total_launches: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub migrated_count: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub instant_bond_count: Option<i64>,
+    #[serde(default)]
+    pub bond_rate_pct: Option<f64>,
+    #[serde(default)]
+    pub recent_bond_rate_pct: Option<f64>,
+    #[serde(default)]
+    pub last_launch_at: Option<String>,
+    #[serde(default)]
+    pub last_bond_at: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub labels: Vec<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Another recent token of the same deployer.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerOtherToken {
+    #[serde(default)]
+    pub mint: Option<String>,
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    #[serde(default)]
+    pub launched_at: Option<String>,
+    #[serde(default)]
+    pub bonding_status: Option<String>,
+    #[serde(default)]
+    pub ath_market_cap_usd: Option<f64>,
+}
+
+/// `data` of `GET /v1/tokens/deployer`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TokenDeployerResponse {
+    #[serde(default)]
+    pub token: DeployerToken,
+    #[serde(default)]
+    pub deployer: DeployerCard,
+    #[serde(default)]
+    pub deployer_position: Option<DeployerPosition>,
+    #[serde(default)]
+    pub tracked_wallets: Option<TokenTrackedWallets>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub other_tokens: Vec<DeployerOtherToken>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Launchpad launches, migrations and bond rate inside the leaderboard period.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerPeriodStats {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub launchpad_launches: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub migrated_count: Option<i64>,
+    #[serde(default)]
+    pub bond_rate_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerLeaderboardEntry {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub rank: Option<i64>,
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default)]
+    pub profile: Option<DeployerIdentity>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub tier: Option<DeployerTier>,
+    #[serde(default)]
+    pub tier_confidence: Option<String>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub total_launches: Option<i64>,
+    #[serde(default)]
+    pub last_launch_at: Option<String>,
+    /// All time.
+    #[serde(default)]
+    pub bonding_stats: Option<DeployerBondingStats>,
+    #[serde(default)]
+    pub period_stats: Option<DeployerPeriodStats>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// How many deployers are known on a chain and since when launches are tracked live.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerCoverage {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub deployers_known: Option<i64>,
+    #[serde(default)]
+    pub tracking_since: Option<String>,
+}
+
+/// `data` of `GET /v1/deployers/leaderboard`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerLeaderboardResponse {
+    #[serde(default, deserialize_with = "lenient")]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub period: Option<String>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub coverage: Option<DeployerCoverage>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub leaderboard: Vec<DeployerLeaderboardEntry>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// A launch or migration with the deployer behind it.
+///
+/// Used for the entries of `GET /v1/deployers/feed` and for the `data` of a
+/// deployer stream message. The feed sends `event` inside each entry; the
+/// stream sends it on the message ([`DeployerStreamMessage::event`]) and
+/// `blockchain` and `currency` inside `data`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerFeedEvent {
+    #[serde(default, deserialize_with = "lenient")]
+    pub event: Option<DeployerEvent>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Launch time or migration time, ISO 8601 UTC.
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub token: DeployerToken,
+    /// The deployer card at the time of the request or event.
+    #[serde(default)]
+    pub deployer: DeployerCard,
+    /// Migrations: tracked buys on the way to the migration. Usually zero or
+    /// `None` for launches.
+    #[serde(default)]
+    pub tracked_wallets: Option<TokenTrackedWallets>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `data` of `GET /v1/deployers/feed`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerFeedResponse {
+    #[serde(default, deserialize_with = "lenient")]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub events: Vec<DeployerFeedEvent>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// A launch or migration delivered on the `deployer.<chain>` websocket channel.
+///
+/// The gateway sends other messages on the same connection (subscription
+/// replies, other streams); [`DeployerStreamMessage::parse`] returns `None` for
+/// those.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeployerStreamMessage {
+    #[serde(default)]
+    pub success: Option<bool>,
+    /// For example `deployer.solana`.
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub event: Option<DeployerEvent>,
+    #[serde(default)]
+    pub data: DeployerFeedEvent,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl DeployerStreamMessage {
+    /// Parses one text frame from the gateway. Returns `None` unless it is a
+    /// deployer event (channel `deployer.*` with an `event`).
+    ///
+    /// ```
+    /// use cabalspy::{DeployerEvent, DeployerStreamMessage};
+    ///
+    /// let frame = r#"{"success": true, "channel": "deployer.solana", "event": "launch",
+    ///                 "data": {"token": {"mint": "M"}, "deployer": {"wallet": "W", "tier": "good"}}}"#;
+    /// let msg = DeployerStreamMessage::parse(frame).unwrap();
+    /// assert_eq!(msg.event, Some(DeployerEvent::Launch));
+    /// assert_eq!(msg.data.deployer.wallet.as_deref(), Some("W"));
+    ///
+    /// assert!(DeployerStreamMessage::parse(r#"{"type": "subscribed", "stream": "deployer"}"#).is_none());
+    /// ```
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut msg: Self = serde_json::from_str(text).ok()?;
+        let is_deployer = msg
+            .channel
+            .as_deref()
+            .is_some_and(|c| c.starts_with("deployer."));
+        if !is_deployer || msg.event.is_none() {
+            return None;
+        }
+        if msg.data.event.is_none() {
+            msg.data.event = msg.event;
+        }
+        Some(msg)
+    }
 }
 
 // ── system ───────────────────────────────────────────────────────────────────

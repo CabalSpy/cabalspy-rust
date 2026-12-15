@@ -2,13 +2,13 @@
 
 Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, Base, BNB Chain, Ethereum, Robinhood Chain and Elysium**.
 
-Track what Key Opinion Leaders, smart money wallets and whales are actually buying — with PnL, holder data, cluster signals, bundle detection and our curated calls.
+Track what Key Opinion Leaders, smart money wallets and whales are actually buying — with PnL, holder data, cluster signals, bundle detection and our curated calls — and check the token deployer behind any launch: tier, bond rate, dev sells and creator fees.
 
-**What you can build with it:** copy-trading bots, KOL leaderboards, memecoin alert systems, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
+**What you can build with it:** copy-trading bots, dev checkers and new-launch snipers, KOL leaderboards, memecoin alert systems, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
 
 ```toml
 [dependencies]
-cabalspy = "0.3"
+cabalspy = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -171,6 +171,70 @@ println!("{:?} % reached 2x", stats.data.totals.hit_rate.get("2x"));
 calls are on the next page, via `pagination.next_cursor`. For calls as they happen, subscribe to
 `{"op":"subscribe","stream":"call"}` on the websocket gateway.
 
+## Deployers
+
+Token deployers are the wallets that create tokens. Every deployer gets a tier (`Elite`, `Good`,
+`Moderate`, `Rising`, `Cold`, `New`, `Unrated`) from how often their launchpad tokens migrate.
+Covers `Solana`, `Bnb`, `Base`, `Eth` and `Rh`; Elysium is rejected before a request goes out.
+
+```rust
+use cabalspy::{Chain, DeployerActivityOpts, DeployerActivityType, DeployerFeedOpts, DeployerEvent,
+               DeployerLeaderboardOpts, DeployerPeriod, DeployerTier, DeployerTokensOpts, DeployerTokenStatus};
+
+// Who created this token, and is the dev any good?
+let dev = client.tokens().deployer(Chain::Solana, "TOKEN_MINT").await?;
+println!("{:?} {:?} bond rate {:?}%", dev.data.deployer.wallet, dev.data.deployer.tier, dev.data.deployer.bond_rate_pct);
+
+// The full record: launches, bonding, ATHs, dev trading, creator fees, funding, KOL buys.
+let profile = client.deployers().profile(Chain::Solana, "DEPLOYER_WALLET").await?;
+println!("{:?} {:?}", profile.data.quality.tier, profile.data.creator_fees.and_then(|f| f.total_claimed_usd));
+
+// Their migrated tokens, and whether they sold into the first buyers.
+let tokens = client.deployers().tokens(Chain::Solana, "DEPLOYER_WALLET", DeployerTokensOpts {
+    status: Some(DeployerTokenStatus::Migrated),
+    ..Default::default()
+}).await?;
+let sells = client.deployers().activity(Chain::Solana, "DEPLOYER_WALLET", DeployerActivityOpts {
+    types: vec![DeployerActivityType::DevSell, DeployerActivityType::DevTransferOut],
+    ..Default::default()
+}).await?;
+
+// Best devs this week, and the latest migrations by good devs.
+let board = client.deployers().leaderboard(Chain::Solana, DeployerLeaderboardOpts {
+    period: Some(DeployerPeriod::D7),
+    tiers: vec![DeployerTier::Elite, DeployerTier::Good],
+    ..Default::default()
+}).await?;
+let feed = client.deployers().feed(Chain::Solana, DeployerFeedOpts {
+    event: Some(DeployerEvent::Migration),
+    min_tier: Some(DeployerTier::Good),
+    ..Default::default()
+}).await?;
+```
+
+`tokens`, `activity` and `feed` are paginated through `pagination.next_cursor`.
+
+For launches and migrations as they happen, build the frame with `DeployerSubscription`, send it on
+`client.websocket_url()` and read events with `DeployerStreamMessage::parse`:
+
+```rust
+use cabalspy::{DeployerSubscription, DeployerStreamMessage};
+
+let subscribe = DeployerSubscription {
+    chain: Some(Chain::Solana),            // None for deployer.*, every chain
+    events: vec![DeployerEvent::Migration],
+    min_tier: Some(DeployerTier::Good),
+    ..Default::default()
+}.subscribe_message()?;
+// ws.send(subscribe.to_string()) ... then for every text frame:
+if let Some(msg) = DeployerStreamMessage::parse(&frame) {
+    println!("{:?} {:?} by {:?}", msg.event, msg.data.token.token_symbol, msg.data.deployer.tier);
+}
+```
+
+Each delivered stream event costs 1 credit, so filter with `events`, `min_tier` or `deployers`
+(a watch list of up to 500 wallets).
+
 ## Polling a token's trades
 
 `transactions_with` takes a `since` time and returns only the trades from then on. A poll that
@@ -242,7 +306,8 @@ println!("{} {:?}", env.status, env.rate_limit.remaining);
 
 REST is complete. The websocket gateway is not wrapped yet; until it is, connect to
 `client.websocket_url()` with `tokio-tungstenite` and send
-`{"op":"subscribe","stream":"tx","blockchain":"solana","type":"kol"}`.
+`{"op":"subscribe","stream":"tx","blockchain":"solana","type":"kol"}`. For the deployer stream,
+`DeployerSubscription` and `DeployerStreamMessage` build and parse the messages for you.
 
 ## FAQ
 
@@ -263,6 +328,14 @@ you can query either or merge them.
 On Solana, KOL wallets often buy through Jito bundles together with side wallets they control, which
 hides the true size of a position. The bundle endpoint groups those wallets, reports a confidence
 score and exposes the evidence: fee match, block index, adjacency to the KOL transaction.
+
+### What is a token deployer tier?
+
+A grade for the wallet that created a token, from how many of its launchpad tokens migrated (bonded)
+overall and over the last 10. `Elite` needs 5 or more migrations with both rates at 40% or more;
+`Cold` launched 3 or more times without meeting any bar. Tokens bonded the moment they launch do not
+count, so they cannot inflate the rate. Full rules at
+[docs.cabalspy.xyz/deployer-profile](https://docs.cabalspy.xyz/deployer-profile#deployer-tiers).
 
 ### Which async runtime does this need?
 

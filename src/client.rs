@@ -274,6 +274,9 @@ impl CabalSpy {
     pub fn bundle(&self) -> Bundle<'_> {
         Bundle { client: self }
     }
+    pub fn deployers(&self) -> Deployers<'_> {
+        Deployers { client: self }
+    }
 
     // ── plumbing ─────────────────────────────────────────────────────────
 
@@ -531,6 +534,91 @@ fn push_list<T: ToString>(query: &mut Query, key: &str, values: &[T]) {
         let joined: Vec<String> = values.iter().map(|v| v.to_string()).collect();
         push(query, key, joined.join(","));
     }
+}
+
+/// Optional parameters for [`Deployers::tokens`].
+#[derive(Debug, Clone, Default)]
+pub struct DeployerTokensOpts {
+    /// Server default `all`.
+    pub status: Option<DeployerTokenStatus>,
+    /// 1 to 100. Server default 20.
+    pub limit: Option<u32>,
+    /// `pagination.next_cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+/// Optional parameters for [`Deployers::activity`].
+#[derive(Debug, Clone, Default)]
+pub struct DeployerActivityOpts {
+    /// Empty for every event type.
+    pub types: Vec<DeployerActivityType>,
+    /// Only events for this token. Dev trades are then read for it in full.
+    pub mint: Option<String>,
+    /// 1 to 200. Server default 50.
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// Optional parameters for [`Deployers::leaderboard`].
+#[derive(Debug, Clone, Default)]
+pub struct DeployerLeaderboardOpts {
+    /// Server default `tier` (tier, then migrations).
+    pub sort: Option<DeployerSort>,
+    /// Server default `30d`. Only deployers who launched in the period are ranked.
+    pub period: Option<DeployerPeriod>,
+    /// Empty for every tier.
+    pub tiers: Vec<DeployerTier>,
+    /// 1 to 100. Server default 50.
+    pub limit: Option<u32>,
+}
+
+/// Optional parameters for [`Deployers::feed`].
+#[derive(Debug, Clone, Default)]
+pub struct DeployerFeedOpts {
+    /// `None` for launches and migrations.
+    pub event: Option<DeployerEvent>,
+    /// Only deployers at this tier or better. `None` for everyone.
+    /// [`DeployerTier::Unrated`] is rejected.
+    pub min_tier: Option<DeployerTier>,
+    /// Also list tokens bonded the moment they launched. Server default false.
+    pub include_instant: Option<bool>,
+    /// 1 to 100. Server default 20.
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// Rejects a chain the deployer endpoints do not cover.
+pub(crate) fn check_deployer_chain(chain: Chain) -> Result<()> {
+    if chain.has_deployers() {
+        return Ok(());
+    }
+    Err(Error::InvalidRequest {
+        message: format!("{chain} has no deployer data; deployers cover solana, bnb, base, eth and rh"),
+    })
+}
+
+/// Rejects [`DeployerTier::Unrated`] as a minimum tier.
+pub(crate) fn check_min_tier(min_tier: Option<DeployerTier>) -> Result<()> {
+    if min_tier == Some(DeployerTier::Unrated) {
+        return Err(Error::InvalidRequest {
+            message: "min_tier accepts elite, good, moderate, rising, cold or new; leave it None for everyone"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn deployer_query(chain: Chain, address: &str) -> Result<Query> {
+    check_deployer_chain(chain)?;
+    if address.trim().is_empty() {
+        return Err(Error::InvalidRequest {
+            message: "address must not be empty".to_string(),
+        });
+    }
+    let mut query = Query::new();
+    push(&mut query, "blockchain", chain);
+    push(&mut query, "address", address);
+    Ok(query)
 }
 
 impl FeedOpts {
@@ -869,6 +957,17 @@ impl Tokens<'_> {
         }
         self.client.post("/tokens/batch", body).await
     }
+
+    /// `GET /v1/tokens/deployer` — who created this token: the deployer card
+    /// with tier and bond rate, the dev's position in the token, tracked buys
+    /// and the deployer's other recent tokens.
+    pub async fn deployer(&self, chain: Chain, mint: &str) -> Result<Envelope<TokenDeployerResponse>> {
+        check_deployer_chain(chain)?;
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push(&mut query, "mint", mint);
+        self.client.get("/tokens/deployer", query).await
+    }
 }
 
 /// The transaction feed.
@@ -1065,6 +1164,96 @@ impl Calls<'_> {
     }
 }
 
+/// Token deployers: the wallets that create tokens, their tier, bond rate,
+/// launches, dev trading and creator fees. Solana, BNB Chain, Base, Ethereum
+/// and Robinhood Chain.
+///
+/// To look up the deployer of one token, use [`Tokens::deployer`].
+#[derive(Debug)]
+pub struct Deployers<'a> {
+    client: &'a CabalSpy,
+}
+
+impl Deployers<'_> {
+    /// `GET /v1/deployers/profile` — tier, launch and bonding stats, token
+    /// performance, the dev's own trading, creator fees, funding source and the
+    /// tracked wallets that bought their tokens.
+    ///
+    /// A deployer never seen before is loaded on the first request, which can
+    /// take a second longer.
+    pub async fn profile(&self, chain: Chain, address: &str) -> Result<Envelope<DeployerProfile>> {
+        let query = deployer_query(chain, address)?;
+        self.client.get("/deployers/profile", query).await
+    }
+
+    /// `GET /v1/deployers/tokens` — every token the deployer created, newest
+    /// first. Follow `pagination.next_cursor` with `cursor`.
+    pub async fn tokens(
+        &self,
+        chain: Chain,
+        address: &str,
+        opts: DeployerTokensOpts,
+    ) -> Result<Envelope<DeployerTokensResponse>> {
+        let mut query = deployer_query(chain, address)?;
+        push_opt(&mut query, "status", opts.status);
+        push_opt(&mut query, "limit", opts.limit);
+        push_opt(&mut query, "cursor", opts.cursor);
+        self.client.get("/deployers/tokens", query).await
+    }
+
+    /// `GET /v1/deployers/activity` — launches, migrations, dev buys and sells,
+    /// transfers and fee claims, newest first.
+    ///
+    /// Without `mint`, dev trades, transfers and fee claims are read for the
+    /// deployer's newest tokens only; `data.dev_trades_scope` says which.
+    pub async fn activity(
+        &self,
+        chain: Chain,
+        address: &str,
+        opts: DeployerActivityOpts,
+    ) -> Result<Envelope<DeployerActivityResponse>> {
+        let mut query = deployer_query(chain, address)?;
+        push_list(&mut query, "types", &opts.types);
+        push_opt(&mut query, "mint", opts.mint);
+        push_opt(&mut query, "limit", opts.limit);
+        push_opt(&mut query, "cursor", opts.cursor);
+        self.client.get("/deployers/activity", query).await
+    }
+
+    /// `GET /v1/deployers/leaderboard` — the best deployers on a chain.
+    /// Refreshed every 5 minutes. Not paginated.
+    pub async fn leaderboard(
+        &self,
+        chain: Chain,
+        opts: DeployerLeaderboardOpts,
+    ) -> Result<Envelope<DeployerLeaderboardResponse>> {
+        check_deployer_chain(chain)?;
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push_opt(&mut query, "sort", opts.sort);
+        push_opt(&mut query, "period", opts.period);
+        push_list(&mut query, "tier", &opts.tiers);
+        push_opt(&mut query, "limit", opts.limit);
+        self.client.get("/deployers/leaderboard", query).await
+    }
+
+    /// `GET /v1/deployers/feed` — recent launches and migrations on a chain,
+    /// newest first, each with the deployer card. For events as they happen,
+    /// subscribe with [`crate::DeployerSubscription`].
+    pub async fn feed(&self, chain: Chain, opts: DeployerFeedOpts) -> Result<Envelope<DeployerFeedResponse>> {
+        check_deployer_chain(chain)?;
+        check_min_tier(opts.min_tier)?;
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push_opt(&mut query, "event", opts.event);
+        push_opt(&mut query, "min_tier", opts.min_tier);
+        push_opt(&mut query, "include_instant", opts.include_instant);
+        push_opt(&mut query, "limit", opts.limit);
+        push_opt(&mut query, "cursor", opts.cursor);
+        self.client.get("/deployers/feed", query).await
+    }
+}
+
 /// Kept out of the public surface, but used by the type checker in tests.
 #[allow(dead_code)]
 fn _assert_send_sync() {
@@ -1107,6 +1296,23 @@ mod tests {
         assert_eq!(get("limit").as_deref(), Some("50"));
         assert_eq!(get("type").as_deref(), Some("kol"));
         assert_eq!(get("since"), None, "since is added by transactions_with only");
+    }
+
+    #[test]
+    fn deployer_queries_check_chain_and_address() {
+        let query = deployer_query(Chain::Base, "0xabc").unwrap();
+        assert_eq!(query, vec![
+            ("blockchain".to_string(), "base".to_string()),
+            ("address".to_string(), "0xabc".to_string()),
+        ]);
+        assert!(matches!(deployer_query(Chain::Elysium, "0xabc"), Err(Error::InvalidRequest { .. })));
+        assert!(deployer_query(Chain::Solana, " ").is_err());
+        assert!(check_min_tier(Some(DeployerTier::Unrated)).is_err());
+        assert!(check_min_tier(Some(DeployerTier::New)).is_ok());
+
+        let mut query = Query::new();
+        push_list(&mut query, "types", &[DeployerActivityType::DevSell, DeployerActivityType::FeeClaim]);
+        assert_eq!(query[0].1, "dev_sell,fee_claim");
     }
 
     #[test]
