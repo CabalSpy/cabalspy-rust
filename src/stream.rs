@@ -14,8 +14,11 @@ use crate::models::{Chain, DeployerEvent, DeployerTier};
 /// Most deployer wallets one subscription can watch.
 pub const DEPLOYER_STREAM_MAX_WALLETS: usize = 500;
 
-/// A subscription to the deployer stream: token launches and migrations with
-/// the deployer's tier and record, live.
+/// Most tokens one subscription can watch.
+pub const DEPLOYER_STREAM_MAX_MINTS: usize = 500;
+
+/// A subscription to the deployer stream: token launches, migrations and the
+/// dev's own trades, with the deployer's tier and record, live.
 ///
 /// One subscription per channel: subscribing to the same channel again
 /// replaces its filters. Each delivered event costs 1 credit, so filter to what
@@ -37,14 +40,20 @@ pub const DEPLOYER_STREAM_MAX_WALLETS: usize = 500;
 pub struct DeployerSubscription {
     /// `None` subscribes to `deployer.*`, every chain.
     pub chain: Option<Chain>,
-    /// Empty for launches and migrations.
+    /// Empty for launches and migrations. Dev trades are only sent when you list
+    /// [`DeployerEvent::DevBuy`] or [`DeployerEvent::DevSell`].
     pub events: Vec<DeployerEvent>,
     /// Only deployers at this tier or better. `None` for everyone.
     pub min_tier: Option<DeployerTier>,
     /// A watch list of deployer wallets, at most 500. Empty for every deployer.
     pub deployers: Vec<String>,
-    /// Also send migrations of tokens bonded the moment they launched
-    /// (launchpads without a curve, common on Base). Server default false.
+    /// Only these tokens, at most 500. Empty for every token.
+    pub mints: Vec<String>,
+    /// Dev trades only: leave out trades below this value in USD, and trades
+    /// whose value is unknown.
+    pub min_value_usd: Option<f64>,
+    /// `Some(false)` leaves out tokens that bonded within 60 seconds of launch.
+    /// Server default true.
     pub include_instant: Option<bool>,
 }
 
@@ -58,7 +67,8 @@ impl DeployerSubscription {
     }
 
     /// The `subscribe` frame. Fails before anything is sent for a chain without
-    /// deployer data, more than 500 wallets, or `Unrated` as the minimum tier.
+    /// deployer data, more than 500 wallets or tokens, or `Unrated` or `Rugger`
+    /// as the minimum tier.
     pub fn subscribe_message(&self) -> Result<Value> {
         if let Some(chain) = self.chain {
             check_deployer_chain(chain)?;
@@ -73,6 +83,15 @@ impl DeployerSubscription {
             });
         }
 
+        if self.mints.len() > DEPLOYER_STREAM_MAX_MINTS {
+            return Err(Error::InvalidRequest {
+                message: format!(
+                    "at most {DEPLOYER_STREAM_MAX_MINTS} mints per subscription, received {}",
+                    self.mints.len()
+                ),
+            });
+        }
+
         let mut message = json!({ "op": "subscribe", "channel": self.channel() });
         if !self.events.is_empty() {
             let events: Vec<&str> = self.events.iter().map(|e| e.as_str()).collect();
@@ -83,6 +102,12 @@ impl DeployerSubscription {
         }
         if !self.deployers.is_empty() {
             message["deployers"] = json!(self.deployers);
+        }
+        if !self.mints.is_empty() {
+            message["mints"] = json!(self.mints);
+        }
+        if let Some(min_value_usd) = self.min_value_usd {
+            message["min_value_usd"] = json!(min_value_usd);
         }
         if let Some(include_instant) = self.include_instant {
             message["include_instant"] = json!(include_instant);
@@ -119,6 +144,7 @@ mod tests {
             min_tier: Some(DeployerTier::Elite),
             deployers: vec!["0xfdcad9c77dea8361a4a4c4f0e394c98fabe30a93".to_string()],
             include_instant: Some(true),
+            ..Default::default()
         };
         assert_eq!(
             sub.subscribe_message().unwrap(),
@@ -139,6 +165,27 @@ mod tests {
     }
 
     #[test]
+    fn dev_trades_can_be_filtered_by_token_and_value() {
+        let sub = DeployerSubscription {
+            chain: Some(Chain::Solana),
+            events: vec![DeployerEvent::DevBuy, DeployerEvent::DevSell],
+            mints: vec!["M1".to_string()],
+            min_value_usd: Some(100.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            sub.subscribe_message().unwrap(),
+            json!({
+                "op": "subscribe",
+                "channel": "deployer.solana",
+                "events": ["dev_buy", "dev_sell"],
+                "mints": ["M1"],
+                "min_value_usd": 100.0
+            })
+        );
+    }
+
+    #[test]
     fn impossible_subscriptions_are_rejected_locally() {
         let elysium = DeployerSubscription {
             chain: Some(Chain::Elysium),
@@ -152,8 +199,20 @@ mod tests {
         };
         assert!(unrated.subscribe_message().is_err());
 
+        let rugger = DeployerSubscription {
+            min_tier: Some(DeployerTier::Rugger),
+            ..Default::default()
+        };
+        assert!(rugger.subscribe_message().is_err());
+
         let too_many = DeployerSubscription {
             deployers: vec!["w".to_string(); DEPLOYER_STREAM_MAX_WALLETS + 1],
+            ..Default::default()
+        };
+        assert!(too_many.subscribe_message().is_err());
+
+        let too_many = DeployerSubscription {
+            mints: vec!["m".to_string(); DEPLOYER_STREAM_MAX_MINTS + 1],
             ..Default::default()
         };
         assert!(too_many.subscribe_message().is_err());

@@ -1,13 +1,16 @@
 //! # CabalSpy
 //!
 //! Official Rust client for the [CabalSpy API](https://docs.cabalspy.xyz): a realtime
-//! multichain data layer for labeled wallets, covering Solana, Base, BNB Chain,
+//! multichain data layer for labeled wallets, covering Solana, BNB Chain, Base,
 //! Ethereum, Robinhood Chain and Elysium.
 //!
 //! Track what Key Opinion Leaders, smart money wallets and whales are actually
 //! buying, with PnL, holder data, cluster signals and bundle detection, and
-//! check the token deployer behind a launch: tier, bond rate, dev sells and
-//! creator fees.
+//! check the token deployer behind a launch: tier, bond rate, rugs, dev sells
+//! and creator fees.
+//!
+//! The crate wraps the REST API and the deployer webhooks. It does not open
+//! websocket streams, see [`stream`].
 //!
 //! ```no_run
 //! use cabalspy::{CabalSpy, Chain, Period, SignalMode, SignalOpts, WalletType, LeaderboardOpts};
@@ -95,7 +98,13 @@
 //!
 //! [`CabalSpy::deployers`] covers the wallets that create tokens on Solana, BNB
 //! Chain, Base, Ethereum and Robinhood Chain ([`DEPLOYER_CHAINS`]); Elysium is
-//! rejected locally. [`Tokens::deployer`] starts from a token instead.
+//! rejected locally. [`Tokens::deployer`] starts from a token instead, and
+//! [`Tokens::almost_bonded`] lists tokens close to completing their curve on
+//! Solana, BNB Chain and Robinhood Chain ([`ALMOST_BONDED_CHAINS`]).
+//!
+//! The tiers from [`DeployerTier::Elite`] to [`DeployerTier::New`] come from the
+//! bond history and exist on Solana, BNB Chain and Robinhood Chain. On Base and
+//! Ethereum a deployer is `Unrated` or `Rugger`.
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), cabalspy::Error> {
@@ -119,18 +128,21 @@
 //! # Ok(()) }
 //! ```
 //!
-//! For live launches and migrations build the subscribe frame with
+//! For live launches, migrations and dev trades build the subscribe frame with
 //! [`DeployerSubscription`] and parse events with [`DeployerStreamMessage::parse`].
+//! To get events without an open connection, use [`CabalSpy::webhooks`] and check
+//! every call with [`verify_webhook_signature`].
 //!
 //! ## Market cap availability
 //!
-//! On REST, `market_cap`, `price`, `unrealized_pnl_*` and `remaining_*` are
-//! populated for Solana only; on the other chains they are `None`. Realized PnL,
-//! invested amounts, holdings and counters work everywhere. See
-//! [`Chain::has_rest_marketcap`].
+//! On REST, [`Tokens::stats`] and [`Tokens::holders`] return market cap and price
+//! on every chain; `market_cap_source` says whether the value is live or taken from
+//! the last tracked trade. `unrealized_pnl_*`, `remaining_*` and the entry market
+//! cap are filled on Solana only, see [`Chain::has_rest_unrealized_pnl`]. Realized
+//! PnL, invested amounts, holdings and counters work everywhere.
 //!
-//! The websocket gateway populates those fields on every chain, and unlike REST it
-//! does not zero the unrealized values once a position is fully sold.
+//! The websocket gateway sends the unrealized values on every chain, and unlike
+//! REST it does not zero them once a position is fully sold.
 //!
 //! ## Timestamps
 //!
@@ -146,10 +158,12 @@ pub mod client;
 pub mod error;
 pub mod models;
 pub mod stream;
+pub mod webhooks;
 
 pub use client::{
-    Analytics, Bundle, CabalSpy, CabalSpyBuilder, Calls, CallsOpts, DeployerActivityOpts, DeployerFeedOpts,
-    DeployerLeaderboardOpts, DeployerTokensOpts, Deployers, FeedOpts, LeaderboardOpts, Signals, SignalOpts,
+    AlmostBondedOpts, Analytics, BestTokensOpts, Bundle, CabalSpy, CabalSpyBuilder, Calls, CallsOpts,
+    DeployerActivityOpts, DeployerFeedOpts, DeployerHistoryOpts, DeployerLeaderboardOpts, DeployerTokensOpts,
+    Deployers, FeedOpts, HistoryOpts, LeaderboardOpts, SignalHistoryOpts, Signals, SignalOpts,
     System, TokenOpts, Tokens, Transactions, Wallets, BATCH_MAX_ADDRESSES, BATCH_MAX_MINTS, DEFAULT_BASE_URL,
     DEFAULT_WS_URL, DEMO_API_KEY,
 };
@@ -174,7 +188,18 @@ pub use models::{
     TokenBonding, TokenDeployerResponse, TokenDistribution, TokenSecurity, TokenSocials, TokenTrackedWallets,
     DEPLOYER_CHAINS,
 };
-pub use stream::{DeployerSubscription, DEPLOYER_STREAM_MAX_WALLETS};
+pub use models::{
+    AfterBondStats, AlmostBondedResponse, AlmostBondedSort, AlmostBondedToken, BestToken, BestTokensResponse,
+    BestTokensSort, DeployerDayRecord, DeployerHistoryResponse, DeployerStatsPeriod, DeployerStatsResponse,
+    DeployerTierChange, DevHolding, DevTrade, LaunchMultiples, LaunchpadStats, LinkedDeployer,
+    LinkedDeployersResponse, LinkedFunding, LinkedGroup, ALMOST_BONDED_CHAINS, CALL_CHAINS,
+};
+pub use stream::{DeployerSubscription, DEPLOYER_STREAM_MAX_MINTS, DEPLOYER_STREAM_MAX_WALLETS};
+pub use webhooks::{
+    verify_webhook_signature, DeployerWebhookData, DeployerWebhookEvent, Webhook, WebhookCreate, WebhookDeleted,
+    WebhookDelivery, WebhookEvent, WebhookList, WebhookMinTier, WebhookSignatureError, WebhookStatus,
+    WebhookUpdate, Webhooks, WEBHOOK_MAX_DEPLOYERS, WEBHOOK_TOLERANCE,
+};
 
 /// Parses a timestamp from a response body into Unix seconds, always as UTC.
 ///
@@ -263,7 +288,9 @@ mod tests {
         assert_eq!(Chain::Solana.currency(), "SOL");
         assert_eq!(Chain::Rh.currency(), "ETH");
         assert!(Chain::Solana.has_rest_marketcap());
-        assert!(!Chain::Base.has_rest_marketcap());
+        assert!(Chain::Base.has_rest_marketcap());
+        assert!(Chain::Solana.has_rest_unrealized_pnl());
+        assert!(!Chain::Base.has_rest_unrealized_pnl());
     }
 
     #[test]
@@ -346,7 +373,17 @@ mod tests {
     fn deployer_enums_serialize_to_the_wire_format() {
         assert_eq!(DeployerTier::Elite.as_str(), "elite");
         assert!(DeployerTier::Elite < DeployerTier::Cold);
+        assert!(DeployerTier::Unrated < DeployerTier::Rugger);
+        assert_eq!(serde_json::to_string(&DeployerTier::Rugger).unwrap(), "\"rugger\"");
         assert_eq!(DeployerTokenStatus::NoLaunchpad.as_str(), "no_launchpad");
+        assert_eq!(DeployerTokenStatus::Unknown.as_str(), "unknown");
+        assert_eq!(serde_json::to_string(&DeployerTokenStatus::NoCurve).unwrap(), "\"no_curve\"");
+        assert_eq!(DeployerEvent::DevBuy.as_str(), "dev_buy");
+        assert_eq!(serde_json::to_string(&DeployerEvent::DevSell).unwrap(), "\"dev_sell\"");
+        assert_eq!(DeployerStatsPeriod::H24.as_str(), "24h");
+        assert_eq!(serde_json::to_string(&DeployerStatsPeriod::H24).unwrap(), "\"24h\"");
+        assert_eq!(BestTokensSort::AfterBond.as_str(), "after_bond");
+        assert_eq!(AlmostBondedSort::Eta.as_str(), "eta");
         assert_eq!(DeployerActivityType::DevTransferOut.as_str(), "dev_transfer_out");
         assert_eq!(DeployerSort::BondRate.as_str(), "bond_rate");
         assert_eq!(DeployerPeriod::All.as_str(), "all");
@@ -520,6 +557,27 @@ mod tests {
         assert_eq!(msg.data.token.market.as_ref().unwrap().market_cap_usd, None);
         assert!(msg.data.tracked_wallets.is_none());
 
+        // The token of a dev trade has `rug` as a boolean, unlike the REST token.
+        let frame = r#"{
+            "success": true, "channel": "deployer.solana", "event": "dev_sell",
+            "data": {"blockchain": "solana", "currency": "SOL", "timestamp": "2026-12-23T21:38:13.113Z",
+                     "trade": {"id": "4C7Z:0", "type": "sell", "value": 3.3051289, "value_usd": 194.0675,
+                               "paid_in": {"address": "So1", "amount": 3.3, "native": true},
+                               "market_cap_usd": 6939.11, "seconds_since_launch": 17},
+                     "holding": {"balance_after": 251704949.936, "sold_pct": 10, "sold_all": false},
+                     "token": {"mint": "B6Q", "token_symbol": "GHOST", "rug": false, "rug_at": null,
+                               "bonding": {"status": "bonding", "bonded_at": null, "instant": null}},
+                     "deployer": {"wallet": "CJb", "tier": "rugger", "bond_rate_pct": 0}}
+        }"#;
+        let msg = DeployerStreamMessage::parse(frame).unwrap();
+        assert_eq!(msg.event, Some(DeployerEvent::DevSell));
+        assert_eq!(msg.data.deployer.tier, Some(DeployerTier::Rugger));
+        let trade = msg.data.trade.unwrap();
+        assert_eq!(trade.trade_type.as_deref(), Some("sell"));
+        assert_eq!(trade.seconds_since_launch, Some(17));
+        assert!(trade.extra.contains_key("paid_in"));
+        assert_eq!(msg.data.holding.unwrap().sold_pct, Some(10.0));
+
         // Replies and other streams are not deployer events.
         let reply = r#"{"success": true, "type": "subscribed", "stream": "deployer", "channel": "deployer.solana"}"#;
         assert!(DeployerStreamMessage::parse(reply).is_none());
@@ -528,9 +586,58 @@ mod tests {
     }
 
     #[test]
+    fn bundle_confidence_reads_as_text_or_number() {
+        let raw = r#"{"blockchain": "solana", "bundles": [
+            {"confidence": "verified", "proof_type": "jito_bundle"}, {"confidence": 0.92}, {"confidence": null}]}"#;
+        let b: BundleResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(b.bundles[0].confidence.as_deref(), Some("verified"));
+        assert_eq!(b.bundles[1].confidence.as_deref(), Some("0.92"));
+        assert_eq!(b.bundles[2].confidence, None);
+    }
+
+    #[test]
     fn unknown_tiers_do_not_break_deployer_cards() {
         let card: DeployerCard = serde_json::from_str(r#"{"wallet": "W", "tier": "legendary", "labels": null}"#).unwrap();
         assert_eq!(card.tier, None);
         assert!(card.labels.is_empty());
+    }
+
+    #[test]
+    fn new_deployer_responses_are_parsed() {
+        let raw = r#"{"wallet": "W", "blockchain": "solana", "complete": false, "launches_known": 7, "launches_total": 9,
+            "days": 30, "current_tier": "rugger", "tier_changes": [{"date": "2026-12-01", "from": null, "to": "new"}],
+            "history": [{"date": "2026-12-01", "tier": "new", "total_launches": 1, "rug_rate_pct": null, "launched": 1}]}"#;
+        let h: DeployerHistoryResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(h.current_tier, Some(DeployerTier::Rugger));
+        assert_eq!((h.tier_changes[0].from, h.tier_changes[0].to), (None, Some(DeployerTier::New)));
+        assert_eq!(h.history[0].launched, Some(1));
+        let h: DeployerHistoryResponse =
+            serde_json::from_str(r#"{"date": "2026-01-01", "record": null}"#).unwrap();
+        assert!(h.record.is_none());
+
+        let raw = r#"{"wallet": "W", "funding": {"from": "F", "tag": null, "type": "wallet", "amount": 1.5}, "linked_count": 1,
+            "group": null, "linked_deployers": [{"relation": "same_funding_source", "wallet": "X", "tier": "cold"}]}"#;
+        let l: LinkedDeployersResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(l.funding.unwrap().source_type.as_deref(), Some("wallet"));
+        assert_eq!(l.linked_deployers[0].tier, Some(DeployerTier::Cold));
+
+        let raw = r#"{"tiers": ["elite", "good"], "tokens": [{"rank": 1, "mint": "M", "ath_multiple": null,
+            "after_bond": {"peak_multiple": 3}, "deployer": {"wallet": "W", "tier": "elite"}}]}"#;
+        let b: BestTokensResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(b.tiers, vec![DeployerTier::Elite, DeployerTier::Good]);
+        assert_eq!(b.tokens[0].deployer.tier, Some(DeployerTier::Elite));
+
+        let raw = r#"{"period": "7d", "launches": 100, "bond_rate_pct": 1.2, "after_bond": {"tokens_measured": 4},
+            "deployers_by_tier": {"rugger": 12}, "launch_multiples_by_tier": {"elite": {"reached_2x_pct": 40.5}},
+            "launchpads": [{"name": "none", "launches": 3, "bond_rate_pct": null}]}"#;
+        let s: DeployerStatsResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.deployers_by_tier["rugger"], 12);
+        assert_eq!(s.launch_multiples_by_tier["elite"].reached_2x_pct, Some(40.5));
+
+        let raw = r#"{"min_progress": 80, "count": 1, "tokens": [{"mint": "M", "progress_pct": 93.4,
+            "velocity_pct_per_min": null, "deployer": {"wallet": "W", "tier": null}}, {"mint": "N", "deployer": null}]}"#;
+        let a: AlmostBondedResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(a.tokens[0].progress_pct, Some(93.4));
+        assert!(a.tokens[1].deployer.is_none());
     }
 }

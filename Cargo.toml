@@ -1,9 +1,9 @@
 [package]
 name = "cabalspy"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.75"
-description = "KOL, smart money and token deployer tracking API for Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium. Realtime KOL trades, whale wallets, copy-trading signals, bundle detection, token holders, PnL, and dev checks with deployer tier, bond rate and launches."
+description = "KOL, smart money and token deployer tracking API for Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium. REST client: KOL trades, whale wallets, copy-trading signals, bundle detection, token holders, PnL, dev checks with deployer tier, bond rate and rugs, and webhooks."
 license = "MIT"
 readme = "README.md"
 homepage = "https://www.cabalspy.xyz/sdks/"
@@ -20,14 +20,16 @@ categories = [
 ]
 
 [dependencies]
+hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [features]
 default = []

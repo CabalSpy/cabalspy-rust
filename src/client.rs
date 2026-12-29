@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::error::{error_from_body, error_from_status, ApiErrorBody, Error, RateLimit, Result};
 use crate::models::*;
+use crate::webhooks::Webhooks;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.cabalspy.xyz/v1";
 pub const DEFAULT_WS_URL: &str = "wss://stream.cabalspy.xyz";
@@ -277,12 +278,15 @@ impl CabalSpy {
     pub fn deployers(&self) -> Deployers<'_> {
         Deployers { client: self }
     }
+    pub fn webhooks(&self) -> Webhooks<'_> {
+        Webhooks { client: self }
+    }
 
     // ── plumbing ─────────────────────────────────────────────────────────
 
     /// Any GET, deserialized into `T`. Use this for endpoints not yet wrapped.
     pub async fn get<T: DeserializeOwned>(&self, path: &str, query: Query) -> Result<Envelope<T>> {
-        self.send(reqwest::Method::GET, path, query, None).await
+        self.send(reqwest::Method::GET, path, query, None, true).await
     }
 
     /// Any POST, deserialized into `T`.
@@ -291,17 +295,30 @@ impl CabalSpy {
         path: &str,
         body: serde_json::Value,
     ) -> Result<Envelope<T>> {
-        self.send(reqwest::Method::POST, path, Vec::new(), Some(body))
+        self.send(reqwest::Method::POST, path, Vec::new(), Some(body), true)
             .await
     }
 
-    async fn send<T: DeserializeOwned>(
+    /// `repeatable` is false for requests that must not run twice, such as
+    /// creating a webhook. Those are only repeated when the server cannot have
+    /// acted on them: after a rate limit, or when no connection was made.
+    pub(crate) async fn send<T: DeserializeOwned>(
         &self,
         method: reqwest::Method,
         path: &str,
         query: Query,
         body: Option<serde_json::Value>,
+        repeatable: bool,
     ) -> Result<Envelope<T>> {
+        let may_retry = |error: &Error| {
+            error.is_retryable()
+                && (repeatable
+                    || match error {
+                        Error::RateLimited { .. } => true,
+                        Error::Transport(err) => err.is_connect(),
+                        _ => false,
+                    })
+        };
         let url = format!("{}{}", self.base_url, path);
         let mut last: Option<Error> = None;
 
@@ -325,7 +342,7 @@ impl CabalSpy {
                 Ok(response) => response,
                 Err(err) => {
                     let error = Error::Transport(err);
-                    if error.is_retryable() && attempt < self.max_retries {
+                    if may_retry(&error) && attempt < self.max_retries {
                         last = Some(error);
                         continue;
                     }
@@ -352,7 +369,7 @@ impl CabalSpy {
                     rate_limit,
                     retry_after,
                 );
-                if error.is_retryable() && attempt < self.max_retries {
+                if may_retry(&error) && attempt < self.max_retries {
                     last = Some(error);
                     continue;
                 }
@@ -419,6 +436,17 @@ pub struct LeaderboardOpts {
     pub cursor: Option<String>,
 }
 
+/// Optional parameters for [`Wallets::history_with`].
+#[derive(Debug, Clone, Default)]
+pub struct HistoryOpts {
+    /// The wallet's category, sent as `type`.
+    pub wallet_type: Option<WalletType>,
+    /// Server default 500, maximum 1000.
+    pub limit: Option<u32>,
+    /// `data["pagination"]["next_cursor"]` of the previous page.
+    pub cursor: Option<String>,
+}
+
 /// Optional parameters for the feed endpoints.
 ///
 /// `seconds`, `minutes` and `hours` are alternatives; the server clamps anything
@@ -443,9 +471,9 @@ pub struct SignalOpts {
     pub limit: Option<u32>,
     /// Minimum number of buying wallets for a cluster. Server default 3.
     pub min_wallets: Option<u32>,
-    /// Minimum buy value in the chain's native currency.
+    /// Minimum trade value in the chain's native currency. Entry and exit mode.
     pub min_value: Option<f64>,
-    /// Observation window in hours. Server default 1.
+    /// Observation window in hours. Server default 1, maximum 48.
     pub hours: Option<u32>,
     /// Entry thresholds for kol as CSV, for example `"3,5,10"`.
     pub kol: Option<String>,
@@ -489,6 +517,52 @@ impl SignalOpts {
     }
 }
 
+/// Optional parameters for [`Signals::history_with`].
+///
+/// Everything from `kol` on is a gated filter, with the same meaning as in
+/// [`SignalOpts`]. `min_wallets` and the token age filters do not exist here:
+/// the history lists tokens that at least 2 wallets bought on the same day. Use
+/// `kol` or `smart` to ask for more wallets.
+#[derive(Debug, Clone, Default)]
+pub struct SignalHistoryOpts {
+    /// `"7"`, `"30"`, `"90"` or `"all"`. Server default `"30"`.
+    pub days: Option<String>,
+    pub limit: Option<u32>,
+    /// Entry thresholds for kol as CSV, for example `"3,5,10"`.
+    pub kol: Option<String>,
+    pub smart: Option<String>,
+    pub kol_min_buy: Option<f64>,
+    pub kol_max_buy: Option<f64>,
+    /// Exit thresholds as remaining holders, CSV in descending order.
+    pub kol_exit: Option<String>,
+    pub smart_min_buy: Option<f64>,
+    pub smart_max_buy: Option<f64>,
+    pub smart_exit: Option<String>,
+    /// Comma separated wallet addresses.
+    pub include_wallets: Option<String>,
+    pub exclude_wallets: Option<String>,
+    /// Between 0 and 100.
+    pub min_win_rate: Option<f64>,
+}
+
+impl SignalHistoryOpts {
+    fn apply(self, query: &mut Query) {
+        push_opt(query, "days", self.days);
+        push_opt(query, "limit", self.limit);
+        push_opt(query, "kol", self.kol);
+        push_opt(query, "smart", self.smart);
+        push_opt(query, "kol_min_buy", self.kol_min_buy);
+        push_opt(query, "kol_max_buy", self.kol_max_buy);
+        push_opt(query, "kol_exit", self.kol_exit);
+        push_opt(query, "smart_min_buy", self.smart_min_buy);
+        push_opt(query, "smart_max_buy", self.smart_max_buy);
+        push_opt(query, "smart_exit", self.smart_exit);
+        push_opt(query, "include_wallets", self.include_wallets);
+        push_opt(query, "exclude_wallets", self.exclude_wallets);
+        push_opt(query, "min_win_rate", self.min_win_rate);
+    }
+}
+
 /// Optional parameters for [`Tokens::transactions_with`] and [`Tokens::holders_with`].
 #[derive(Debug, Clone, Default)]
 pub struct TokenOpts {
@@ -508,7 +582,7 @@ pub struct TokenOpts {
 /// Optional parameters for [`Calls::list`].
 #[derive(Debug, Clone, Default)]
 pub struct CallsOpts {
-    /// Empty for every chain. Base has no calls.
+    /// Empty for every chain. Base and Elysium have no calls.
     pub chains: Vec<Chain>,
     /// Empty for every tier.
     pub tiers: Vec<CallTier>,
@@ -521,9 +595,9 @@ pub struct CallsOpts {
 }
 
 fn check_call_chains(chains: &[Chain]) -> Result<()> {
-    if chains.contains(&Chain::Base) {
+    if let Some(chain) = chains.iter().find(|c| !c.has_calls()) {
         return Err(Error::InvalidRequest {
-            message: "base has no calls; calls cover solana, bnb, eth and rh".to_string(),
+            message: format!("{chain} has no calls; calls cover solana, bnb, eth and rh"),
         });
     }
     Ok(())
@@ -570,21 +644,87 @@ pub struct DeployerLeaderboardOpts {
     pub tiers: Vec<DeployerTier>,
     /// 1 to 100. Server default 50.
     pub limit: Option<u32>,
+    /// `pagination.next_cursor` of the previous page. Valid for 30 minutes.
+    pub cursor: Option<String>,
 }
 
 /// Optional parameters for [`Deployers::feed`].
 #[derive(Debug, Clone, Default)]
 pub struct DeployerFeedOpts {
-    /// `None` for launches and migrations.
+    /// `None` for launches and migrations. Dev trades are on the stream only,
+    /// so [`DeployerEvent::DevBuy`] and [`DeployerEvent::DevSell`] are rejected.
     pub event: Option<DeployerEvent>,
     /// Only deployers at this tier or better. `None` for everyone.
-    /// [`DeployerTier::Unrated`] is rejected.
+    /// [`DeployerTier::Unrated`] and [`DeployerTier::Rugger`] are rejected.
     pub min_tier: Option<DeployerTier>,
-    /// Also list tokens bonded the moment they launched. Server default false.
+    /// Only tokens of this launchpad, for example `pumpfun`.
+    pub launchpad: Option<String>,
+    /// Only tokens that at least this many tracked KOL wallets bought.
+    pub min_kols: Option<u32>,
+    /// Only tokens whose highest market cap reached this many USD.
+    pub min_ath_usd: Option<f64>,
+    /// Only events from this date (`2026-12-20`) or time
+    /// (`2026-12-20T10:00:00Z`), UTC.
+    pub from: Option<String>,
+    /// Only events up to this date (the whole day) or time, UTC.
+    pub to: Option<String>,
+    /// Kept for compatibility: every bond proven on chain is listed, however
+    /// fast it was. Server default true.
     pub include_instant: Option<bool>,
     /// 1 to 100. Server default 20.
     pub limit: Option<u32>,
+    /// With rare filters a page can hold few or no events while
+    /// `pagination.has_more` is true. Go on with the cursor to search further back.
     pub cursor: Option<String>,
+}
+
+/// Optional parameters for [`Deployers::history`].
+#[derive(Debug, Clone, Default)]
+pub struct DeployerHistoryOpts {
+    /// How many days back, 1 to 365. Server default 30.
+    pub days: Option<u32>,
+    /// A day like `2026-12-01`. Returns only the record at the end of that day (UTC).
+    pub date: Option<String>,
+}
+
+/// Optional parameters for [`Deployers::best_tokens`].
+#[derive(Debug, Clone, Default)]
+pub struct BestTokensOpts {
+    /// Bonded within this period. Server default `7d`.
+    pub period: Option<DeployerPeriod>,
+    /// Elite, good, moderate or rising. Empty for the server default, elite and good.
+    pub tiers: Vec<DeployerTier>,
+    /// Server default `ath`.
+    pub sort: Option<BestTokensSort>,
+    /// Also list tokens that rugged. Server default false.
+    pub include_rugged: Option<bool>,
+    /// 1 to 100. Server default 20.
+    pub limit: Option<u32>,
+}
+
+/// Optional parameters for [`Tokens::almost_bonded`].
+#[derive(Debug, Clone, Default)]
+pub struct AlmostBondedOpts {
+    /// Lowest curve progress in percent, 60 to 99. Server default 80.
+    pub min_progress: Option<f64>,
+    /// Highest curve progress in percent.
+    pub max_progress: Option<f64>,
+    /// Only tokens of deployers at this tier or better. `None` for everyone.
+    /// [`DeployerTier::Unrated`] and [`DeployerTier::Rugger`] are rejected.
+    pub min_tier: Option<DeployerTier>,
+    /// Server default `progress`.
+    pub sort: Option<AlmostBondedSort>,
+    /// `Some(false)` leaves out tokens whose curve has not moved for 5 minutes.
+    /// Server default true.
+    pub include_stalled: Option<bool>,
+    /// Lowest speed in percentage points per minute.
+    pub min_velocity: Option<f64>,
+    /// Only tokens launched within this many minutes.
+    pub max_age_minutes: Option<f64>,
+    /// For example `pumpfun`. Empty for every launchpad.
+    pub launchpads: Vec<String>,
+    /// 1 to 100. Server default 25.
+    pub limit: Option<u32>,
 }
 
 /// Rejects a chain the deployer endpoints do not cover.
@@ -597,9 +737,9 @@ pub(crate) fn check_deployer_chain(chain: Chain) -> Result<()> {
     })
 }
 
-/// Rejects [`DeployerTier::Unrated`] as a minimum tier.
+/// Rejects [`DeployerTier::Unrated`] and [`DeployerTier::Rugger`] as a minimum tier.
 pub(crate) fn check_min_tier(min_tier: Option<DeployerTier>) -> Result<()> {
-    if min_tier == Some(DeployerTier::Unrated) {
+    if matches!(min_tier, Some(DeployerTier::Unrated | DeployerTier::Rugger)) {
         return Err(Error::InvalidRequest {
             message: "min_tier accepts elite, good, moderate, rising, cold or new; leave it None for everyone"
                 .to_string(),
@@ -696,6 +836,26 @@ impl Wallets<'_> {
         push(&mut query, "address", address);
         push_opt(&mut query, "limit", limit);
         push_opt(&mut query, "cursor", cursor);
+        self.client.get("/wallets/history", query).await
+    }
+
+    /// `GET /v1/wallets/history` with the wallet type: see [`HistoryOpts`] and
+    /// [`Wallets::history`].
+    pub async fn history_with(
+        &self,
+        chain: Chain,
+        address: &str,
+        opts: HistoryOpts,
+    ) -> Result<Envelope<serde_json::Value>> {
+        if let Some(wallet_type) = opts.wallet_type {
+            check_type(chain, wallet_type)?;
+        }
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push(&mut query, "address", address);
+        push_opt(&mut query, "type", opts.wallet_type);
+        push_opt(&mut query, "limit", opts.limit);
+        push_opt(&mut query, "cursor", opts.cursor);
         self.client.get("/wallets/history", query).await
     }
 
@@ -890,6 +1050,7 @@ impl Tokens<'_> {
     /// Passing `None` for the wallet type merges every type of that chain.
     /// Market cap and price are filled on every chain; `market_cap_source` says
     /// whether the value is live or taken from the last tracked trade.
+    /// Unrealized PnL and remaining value are filled on Solana only.
     pub async fn stats(
         &self,
         chain: Chain,
@@ -967,6 +1128,34 @@ impl Tokens<'_> {
         push(&mut query, "blockchain", chain);
         push(&mut query, "mint", mint);
         self.client.get("/tokens/deployer", query).await
+    }
+
+    /// `GET /v1/tokens/almost-bonded` — tokens close to completing their bonding
+    /// curve, with progress, speed, estimated minutes left and the deployer's
+    /// record. Solana, BNB Chain and Robinhood Chain.
+    pub async fn almost_bonded(
+        &self,
+        chain: Chain,
+        opts: AlmostBondedOpts,
+    ) -> Result<Envelope<AlmostBondedResponse>> {
+        if !chain.has_almost_bonded() {
+            return Err(Error::InvalidRequest {
+                message: format!("{chain} has no almost bonded tokens; they cover solana, bnb and rh"),
+            });
+        }
+        check_min_tier(opts.min_tier)?;
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push_opt(&mut query, "min_progress", opts.min_progress);
+        push_opt(&mut query, "max_progress", opts.max_progress);
+        push_opt(&mut query, "min_tier", opts.min_tier);
+        push_opt(&mut query, "sort", opts.sort);
+        push_opt(&mut query, "include_stalled", opts.include_stalled);
+        push_opt(&mut query, "min_velocity", opts.min_velocity);
+        push_opt(&mut query, "max_age_minutes", opts.max_age_minutes);
+        push_list(&mut query, "launchpad", &opts.launchpads);
+        push_opt(&mut query, "limit", opts.limit);
+        self.client.get("/tokens/almost-bonded", query).await
     }
 }
 
@@ -1078,6 +1267,21 @@ impl Signals<'_> {
         push_opt(&mut query, "days", days);
         push_opt(&mut query, "limit", limit);
         push_opt(&mut query, "mode", mode.map(|m| m.as_str()));
+        self.client.get("/signals/history", query).await
+    }
+
+    /// `GET /v1/signals/history` with the gated filters: see [`SignalHistoryOpts`].
+    pub async fn history_with(
+        &self,
+        chain: Chain,
+        wallet_type: WalletType,
+        opts: SignalHistoryOpts,
+    ) -> Result<Envelope<serde_json::Value>> {
+        check_type(chain, wallet_type)?;
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push(&mut query, "type", wallet_type);
+        opts.apply(&mut query);
         self.client.get("/signals/history", query).await
     }
 }
@@ -1221,7 +1425,8 @@ impl Deployers<'_> {
     }
 
     /// `GET /v1/deployers/leaderboard` — the best deployers on a chain.
-    /// Refreshed every 5 minutes. Not paginated.
+    /// Refreshed about every 10 minutes. Follow `pagination.next_cursor` with
+    /// `cursor`; the first 1000 deployers can be paged.
     pub async fn leaderboard(
         &self,
         chain: Chain,
@@ -1234,6 +1439,7 @@ impl Deployers<'_> {
         push_opt(&mut query, "period", opts.period);
         push_list(&mut query, "tier", &opts.tiers);
         push_opt(&mut query, "limit", opts.limit);
+        push_opt(&mut query, "cursor", opts.cursor);
         self.client.get("/deployers/leaderboard", query).await
     }
 
@@ -1243,14 +1449,89 @@ impl Deployers<'_> {
     pub async fn feed(&self, chain: Chain, opts: DeployerFeedOpts) -> Result<Envelope<DeployerFeedResponse>> {
         check_deployer_chain(chain)?;
         check_min_tier(opts.min_tier)?;
+        if matches!(opts.event, Some(DeployerEvent::DevBuy | DeployerEvent::DevSell)) {
+            return Err(Error::InvalidRequest {
+                message: "the feed has launch and migration events; for dev trades use activity or the stream"
+                    .to_string(),
+            });
+        }
         let mut query = Query::new();
         push(&mut query, "blockchain", chain);
         push_opt(&mut query, "event", opts.event);
         push_opt(&mut query, "min_tier", opts.min_tier);
+        push_opt(&mut query, "launchpad", opts.launchpad);
+        push_opt(&mut query, "min_kols", opts.min_kols);
+        push_opt(&mut query, "min_ath_usd", opts.min_ath_usd);
+        push_opt(&mut query, "from", opts.from);
+        push_opt(&mut query, "to", opts.to);
         push_opt(&mut query, "include_instant", opts.include_instant);
         push_opt(&mut query, "limit", opts.limit);
         push_opt(&mut query, "cursor", opts.cursor);
         self.client.get("/deployers/feed", query).await
+    }
+
+    /// `GET /v1/deployers/history` — tier, bond rate and rug ratio day by day
+    /// with every tier change, or the full record of one past day.
+    pub async fn history(
+        &self,
+        chain: Chain,
+        address: &str,
+        opts: DeployerHistoryOpts,
+    ) -> Result<Envelope<DeployerHistoryResponse>> {
+        let mut query = deployer_query(chain, address)?;
+        push_opt(&mut query, "days", opts.days);
+        push_opt(&mut query, "date", opts.date);
+        self.client.get("/deployers/history", query).await
+    }
+
+    /// `GET /v1/deployers/linked` — other deployer wallets connected by their
+    /// first funding, with the combined record of the group. `limit` is 1 to 50,
+    /// server default 25.
+    ///
+    /// Shared funding is a strong hint, not proof that one person runs both wallets.
+    pub async fn linked(
+        &self,
+        chain: Chain,
+        address: &str,
+        limit: Option<u32>,
+    ) -> Result<Envelope<LinkedDeployersResponse>> {
+        let mut query = deployer_query(chain, address)?;
+        push_opt(&mut query, "limit", limit);
+        self.client.get("/deployers/linked", query).await
+    }
+
+    /// `GET /v1/deployers/best-tokens` — the best bonded tokens of highly rated
+    /// deployers. Tokens that rugged later are left out unless you ask for them.
+    pub async fn best_tokens(&self, chain: Chain, opts: BestTokensOpts) -> Result<Envelope<BestTokensResponse>> {
+        check_deployer_chain(chain)?;
+        if let Some(tier) = opts.tiers.iter().find(|t| **t > DeployerTier::Rising) {
+            return Err(Error::InvalidRequest {
+                message: format!("best tokens accept the tiers elite, good, moderate and rising, not {tier}"),
+            });
+        }
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push_opt(&mut query, "period", opts.period);
+        push_list(&mut query, "tier", &opts.tiers);
+        push_opt(&mut query, "sort", opts.sort);
+        push_opt(&mut query, "include_rugged", opts.include_rugged);
+        push_opt(&mut query, "limit", opts.limit);
+        self.client.get("/deployers/best-tokens", query).await
+    }
+
+    /// `GET /v1/deployers/stats` — launches, bond rate, rugs and development
+    /// after the bond for a whole chain, with deployers per tier and a comparison
+    /// of launchpads. Server default for `period` is `7d`.
+    pub async fn stats(
+        &self,
+        chain: Chain,
+        period: Option<DeployerStatsPeriod>,
+    ) -> Result<Envelope<DeployerStatsResponse>> {
+        check_deployer_chain(chain)?;
+        let mut query = Query::new();
+        push(&mut query, "blockchain", chain);
+        push_opt(&mut query, "period", period);
+        self.client.get("/deployers/stats", query).await
     }
 }
 
@@ -1308,11 +1589,20 @@ mod tests {
         assert!(matches!(deployer_query(Chain::Elysium, "0xabc"), Err(Error::InvalidRequest { .. })));
         assert!(deployer_query(Chain::Solana, " ").is_err());
         assert!(check_min_tier(Some(DeployerTier::Unrated)).is_err());
+        assert!(check_min_tier(Some(DeployerTier::Rugger)).is_err());
         assert!(check_min_tier(Some(DeployerTier::New)).is_ok());
 
         let mut query = Query::new();
         push_list(&mut query, "types", &[DeployerActivityType::DevSell, DeployerActivityType::FeeClaim]);
         assert_eq!(query[0].1, "dev_sell,fee_claim");
+    }
+
+    #[test]
+    fn calls_reject_chains_without_calls() {
+        assert!(check_call_chains(&[Chain::Solana, Chain::Bnb, Chain::Eth, Chain::Rh]).is_ok());
+        assert!(check_call_chains(&[]).is_ok());
+        assert!(check_call_chains(&[Chain::Base]).is_err());
+        assert!(check_call_chains(&[Chain::Solana, Chain::Elysium]).is_err());
     }
 
     #[test]
@@ -1358,5 +1648,231 @@ mod tests {
         assert!(demo_info(None, None).is_none());
         // A non-object `demo` value does not break anything.
         assert!(demo_info(Some(serde_json::json!(true)), None).is_none());
+    }
+
+    /// A local server that gives one canned answer per connection and returns
+    /// the request lines and bodies it saw.
+    async fn mock(answers: Vec<(u16, &'static str)>) -> (CabalSpy, tokio::task::JoinHandle<Vec<(String, String)>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CabalSpy::builder()
+            .api_key("test")
+            .base_url(format!("http://{}/v1", listener.local_addr().unwrap()))
+            .max_retries(answers.len() as u32 - 1)
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in answers {
+                let next = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = next else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, sent) = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                        if rest.len() >= length {
+                            break (head.to_string(), rest.to_string());
+                        }
+                    }
+                    assert!(n > 0, "the request ended early");
+                };
+                let line = head.lines().next().unwrap().trim_end_matches(" HTTP/1.1").to_string();
+                seen.push((line, sent));
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (client, server)
+    }
+
+    const EMPTY: &str = r#"{"success":true,"data":{}}"#;
+
+    #[tokio::test]
+    async fn new_deployer_routes_send_the_documented_parameters() {
+        let (client, server) = mock(vec![(200, EMPTY); 7]).await;
+        let deployers = client.deployers();
+        deployers
+            .history(Chain::Solana, "W", DeployerHistoryOpts { days: Some(90), ..Default::default() })
+            .await
+            .unwrap();
+        deployers.linked(Chain::Base, "W", Some(5)).await.unwrap();
+        deployers
+            .best_tokens(
+                Chain::Bnb,
+                BestTokensOpts {
+                    period: Some(DeployerPeriod::D30),
+                    tiers: vec![DeployerTier::Elite, DeployerTier::Rising],
+                    sort: Some(BestTokensSort::AfterBond),
+                    include_rugged: Some(true),
+                    limit: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+        deployers.stats(Chain::Eth, Some(DeployerStatsPeriod::H24)).await.unwrap();
+        client
+            .tokens()
+            .almost_bonded(
+                Chain::Rh,
+                AlmostBondedOpts {
+                    min_progress: Some(90.0),
+                    min_tier: Some(DeployerTier::Good),
+                    sort: Some(AlmostBondedSort::Eta),
+                    include_stalled: Some(false),
+                    launchpads: vec!["a".into(), "b".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        deployers
+            .feed(
+                Chain::Solana,
+                DeployerFeedOpts {
+                    launchpad: Some("pumpfun".into()),
+                    min_kols: Some(2),
+                    min_ath_usd: Some(50000.0),
+                    from: Some("2026-12-01".into()),
+                    to: Some("2026-12-02".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        deployers
+            .leaderboard(Chain::Solana, DeployerLeaderboardOpts { cursor: Some("c1".into()), ..Default::default() })
+            .await
+            .unwrap();
+        let lines: Vec<String> = server.await.unwrap().into_iter().map(|(line, _)| line).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /v1/deployers/history?blockchain=solana&address=W&days=90",
+                "GET /v1/deployers/linked?blockchain=base&address=W&limit=5",
+                "GET /v1/deployers/best-tokens?blockchain=bnb&period=30d&tier=elite%2Crising&sort=after_bond&include_rugged=true&limit=3",
+                "GET /v1/deployers/stats?blockchain=eth&period=24h",
+                "GET /v1/tokens/almost-bonded?blockchain=rh&min_progress=90&min_tier=good&sort=eta&include_stalled=false&launchpad=a%2Cb",
+                "GET /v1/deployers/feed?blockchain=solana&launchpad=pumpfun&min_kols=2&min_ath_usd=50000&from=2026-12-01&to=2026-12-02",
+                "GET /v1/deployers/leaderboard?blockchain=solana&cursor=c1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn history_calls_send_type_and_filters() {
+        let (client, server) = mock(vec![(200, EMPTY); 2]).await;
+        let opts = HistoryOpts { wallet_type: Some(WalletType::Smart), limit: Some(10), ..Default::default() };
+        client.wallets().history_with(Chain::Solana, "W", opts).await.unwrap();
+        let opts = SignalHistoryOpts {
+            days: Some("7".into()),
+            kol: Some("3,5".into()),
+            min_win_rate: Some(60.0),
+            ..Default::default()
+        };
+        client.signals().history_with(Chain::Solana, WalletType::Kol, opts).await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].0, "GET /v1/wallets/history?blockchain=solana&address=W&type=smart&limit=10");
+        assert_eq!(
+            seen[1].0,
+            "GET /v1/signals/history?blockchain=solana&type=kol&days=7&kol=3%2C5&min_win_rate=60"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_operations_use_the_documented_routes() {
+        use crate::webhooks::{WebhookCreate, WebhookStatus, WebhookUpdate};
+        let hook = r#"{"success":true,"data":{"id":"wh_1","secret":"s","status":"active"}}"#;
+        let list = r#"{"success":true,"data":{"webhooks":[{"id":"wh_1"}],"limit":10}}"#;
+        let deleted = r#"{"success":true,"data":{"id":"wh_1","deleted":true}}"#;
+        let test = r#"{"success":true,"data":{"delivered":true,"ok":true,"status":200}}"#;
+        let (client, server) = mock(vec![
+            (201, hook),
+            (200, list),
+            (200, hook),
+            (200, hook),
+            (200, test),
+            (200, hook),
+            (200, deleted),
+        ])
+        .await;
+        let hooks = client.webhooks();
+        let create = WebhookCreate { url: "https://a.example/h".into(), ..Default::default() };
+        assert_eq!(hooks.create(create).await.unwrap().data.secret.as_deref(), Some("s"));
+        assert_eq!(hooks.list().await.unwrap().data.webhooks.len(), 1);
+        hooks.get("wh_1").await.unwrap();
+        let pause = WebhookUpdate { status: Some(WebhookStatus::Paused), ..Default::default() };
+        hooks.update("wh_1", pause).await.unwrap();
+        assert_eq!(hooks.test("wh_1").await.unwrap().data.status, Some(200));
+        hooks.rotate_secret("wh_1").await.unwrap();
+        assert_eq!(hooks.delete("wh_1").await.unwrap().data.deleted, Some(true));
+
+        let seen = server.await.unwrap();
+        let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /v1/webhooks",
+                "GET /v1/webhooks",
+                "GET /v1/webhooks/wh_1",
+                "PATCH /v1/webhooks/wh_1",
+                "POST /v1/webhooks/wh_1/test",
+                "POST /v1/webhooks/wh_1/rotate-secret",
+                "DELETE /v1/webhooks/wh_1",
+            ]
+        );
+        assert_eq!(seen[0].1, r#"{"url":"https://a.example/h"}"#);
+        assert_eq!(seen[3].1, r#"{"status":"paused"}"#);
+    }
+
+    #[tokio::test]
+    async fn creating_a_webhook_is_not_repeated_after_a_server_error() {
+        use crate::webhooks::WebhookCreate;
+        const FAIL: &str = r#"{"success":false,"error":{"code":"internal_error","message":"x"}}"#;
+        let create = || WebhookCreate { url: "https://a.example/h".into(), ..Default::default() };
+
+        let (client, server) = mock(vec![(500, FAIL), (200, EMPTY)]).await;
+        assert!(client.webhooks().create(create()).await.is_err());
+        // The next request gets the second answer, so there was exactly one POST.
+        client.webhooks().list().await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen[1].0, "GET /v1/webhooks");
+
+        // A rate limit means nothing was created, and reads are always repeated.
+        let (client, server) = mock(vec![(429, FAIL), (200, EMPTY)]).await;
+        client.webhooks().create(create()).await.unwrap();
+        assert_eq!(server.await.unwrap().len(), 2);
+        let (client, server) = mock(vec![(500, FAIL), (200, EMPTY)]).await;
+        client.webhooks().list().await.unwrap();
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn impossible_deployer_requests_never_leave() {
+        let client = CabalSpy::builder().api_key("test").base_url("http://127.0.0.1:9").max_retries(0).build().unwrap();
+        fn local<T>(result: Result<T>) -> bool {
+            matches!(result, Err(Error::InvalidRequest { .. }))
+        }
+        let deployers = client.deployers();
+        assert!(local(deployers.stats(Chain::Elysium, None).await));
+        assert!(local(deployers.linked(Chain::Elysium, "W", None).await));
+        assert!(local(client.tokens().almost_bonded(Chain::Base, Default::default()).await));
+        let cold = BestTokensOpts { tiers: vec![DeployerTier::Cold], ..Default::default() };
+        assert!(local(deployers.best_tokens(Chain::Solana, cold).await));
+        let trades = DeployerFeedOpts { event: Some(DeployerEvent::DevSell), ..Default::default() };
+        assert!(local(deployers.feed(Chain::Solana, trades).await));
+        let rugger = DeployerFeedOpts { min_tier: Some(DeployerTier::Rugger), ..Default::default() };
+        assert!(local(deployers.feed(Chain::Solana, rugger).await));
     }
 }

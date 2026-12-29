@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.7.0 — 2026-12-29
+
+Everything the deployer API offers today, webhooks, and corrected texts.
+
+New:
+
+- `client.deployers()`: `history` (rating day by day, or the record of one past day), `linked` (dev
+  wallets connected by funding), `best_tokens` and `stats`
+- `Tokens::almost_bonded`: tokens close to completing their curve, on Solana, BNB Chain and Robinhood Chain
+- `client.webhooks()`: `create`, `list`, `get`, `update`, `delete`, `test` and `rotate_secret`, plus
+  `verify_webhook_signature` and `DeployerWebhookEvent::parse` for the receiving side
+- `DeployerTier::Rugger`, `DeployerTokenStatus::Unknown` and `NoCurve`, `DeployerEvent::DevBuy` and `DevSell`
+- Feed filters `launchpad`, `min_kols`, `min_ath_usd`, `from` and `to`; `cursor` on the deployer leaderboard
+- `Wallets::history_with` (wallet type) and `Signals::history_with` (gated filters)
+- Deployer stream: `mints` and `min_value_usd` on `DeployerSubscription`; dev trades with `trade` and `holding`
+- `rug_count` and `rug_rate_pct` on deployer cards and bonding stats
+- `Chain::has_rest_unrealized_pnl`, `has_calls` and `has_almost_bonded`
+
+Fixed:
+
+- `BundleEntry::confidence` is now text (`low`, `medium`, `high`, `verified`). It was a number, so a
+  text answer could not be read
+- `Chain::has_rest_marketcap` is true on every chain: REST fills market cap and price everywhere, only
+  unrealized PnL and remaining value are limited to Solana
+- Calls on Elysium and `Rugger` as a minimum tier are rejected before a request goes out
+- Comments and README: rate limits are per second, tiers and rugs as they are counted today, Elysium section
+
+Upgrading: the enums above have new variants and the option structs have new fields. A `match` without a
+`_` arm, or a struct literal without `..Default::default()`, needs a small change.
+
 ## 0.6.0 — 2026-12-15
 
 Token deployers: the wallets that create tokens, on Solana, BNB Chain, Base, Ethereum and Robinhood Chain.

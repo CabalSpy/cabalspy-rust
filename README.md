@@ -1,8 +1,12 @@
-# CabalSpy Rust SDK — KOL and smart money wallet tracking API
+# CabalSpy Rust SDK: KOL, smart money and token deployer tracking API
 
-Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, Base, BNB Chain, Ethereum, Robinhood Chain and Elysium**.
+Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium**.
 
 Track what Key Opinion Leaders, smart money wallets and whales are actually buying — with PnL, holder data, cluster signals, bundle detection and our curated calls — and check the token deployer behind any launch: tier, bond rate, dev sells and creator fees.
+
+Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees.
+
+The crate wraps the REST API and the deployer webhooks. It does **not** open websocket streams, see [Status](#status).
 
 **What you can build with it:** copy-trading bots, dev checkers and new-launch snipers, KOL leaderboards, memecoin alert systems, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
 
@@ -89,8 +93,8 @@ let result = client.wallets().list(Chain::Eth, WalletType::Whale, None, None).aw
 
 ### KOL tracking API for Solana
 
-The deepest coverage of the six. Solana is the only chain with `WalletType::Whale`, live market cap,
-pump.fun bonding curve progress, and the bundle endpoint that detects KOL wallets buying through Jito
+The deepest coverage of the six. Solana is the only chain with `WalletType::Whale`, unrealized PnL
+on REST, and the bundle endpoint that detects KOL wallets buying through Jito
 bundles alongside side wallets they control.
 
 ```rust
@@ -100,16 +104,6 @@ for entry in &bundles.data.bundles {
 }
 ```
 
-### KOL tracking API for Base
-
-Base carries both `Kol` and `Smart` wallets. Addresses are EVM format, values are denominated in ETH.
-
-```rust
-let feed = client.transactions()
-    .latest(Chain::Base, WalletType::Smart, FeedOpts { limit: Some(50), ..Default::default() })
-    .await?;
-```
-
 ### KOL tracking API for BNB Chain
 
 `Kol` and `Smart` wallets, denominated in BNB.
@@ -117,6 +111,16 @@ let feed = client.transactions()
 ```rust
 let board = client.wallets()
     .leaderboard(Chain::Bnb, LeaderboardOpts { period: Some(Period::D7), ..Default::default() })
+    .await?;
+```
+
+### KOL tracking API for Base
+
+Base carries both `Kol` and `Smart` wallets. Addresses are EVM format, values are denominated in ETH.
+
+```rust
+let feed = client.transactions()
+    .latest(Chain::Base, WalletType::Smart, FeedOpts { limit: Some(50), ..Default::default() })
     .await?;
 ```
 
@@ -135,19 +139,25 @@ let volume = client.transactions()
     .await?;
 ```
 
-> **Market cap availability differs between REST and websocket.**
+### KOL tracking API for Elysium
+
+Elysium, the Hyperliquid L2, carries `Kol` and `Smart` wallets, denominated in HYPE. Calls and
+deployers do not cover it.
+
+> **Market cap and unrealized PnL**
 >
-> On REST, `market_cap`, `price`, `unrealized_pnl_*` and `remaining_*` are populated for Solana
-> only; elsewhere they are `None`. Realized PnL, invested amounts, holdings and counters work on
-> every chain. See `Chain::has_rest_marketcap()`.
+> On REST, market cap and price are filled on every chain; `unrealized_pnl_*` and `remaining_*`
+> only on Solana, elsewhere they are `None`. Realized PnL, invested amounts, holdings and counters
+> work on every chain. See `Chain::has_rest_unrealized_pnl()`.
 >
-> The gateway populates them on every chain, and unlike REST it does not zero the unrealized
-> values once a position is fully sold.
+> The websocket gateway sends the unrealized values on every chain, and unlike REST it does not
+> zero them once a position is fully sold.
 
 ## Calls
 
 The curated CabalSpy calls, the same ones posted in Discord, with the wallets behind each call and
-how it performed over the 24 hours after it. Chains `Solana`, `Bnb`, `Eth` and `Rh` (Base has none);
+how it performed over the 24 hours after it. Chains `Solana`, `Bnb`, `Eth` and `Rh`
+(Base and Elysium have none);
 tiers `Gamble`, `Moderate`, `Good`, `Big` and `Whale` (the last two on Solana only).
 
 ```rust
@@ -174,8 +184,13 @@ calls are on the next page, via `pagination.next_cursor`. For calls as they happ
 ## Deployers
 
 Token deployers are the wallets that create tokens. Every deployer gets a tier (`Elite`, `Good`,
-`Moderate`, `Rising`, `Cold`, `New`, `Unrated`) from how often their launchpad tokens migrate.
-Covers `Solana`, `Bnb`, `Base`, `Eth` and `Rh`; Elysium is rejected before a request goes out.
+`Moderate`, `Rising`, `Cold`, `New`, `Unrated`, `Rugger`) from how often their launchpad tokens
+migrate and how often they rug. Covers `Solana`, `Bnb`, `Base`, `Eth` and `Rh`; Elysium is rejected
+before a request goes out.
+
+The tiers from `Elite` to `New` need a bonding curve that can be checked on chain, so they exist on
+Solana, BNB Chain and Robinhood Chain. On Base and Ethereum a deployer is `Unrated` or `Rugger`.
+`Rugger` means more than 75% of all launches rugged.
 
 ```rust
 use cabalspy::{Chain, DeployerActivityOpts, DeployerActivityType, DeployerFeedOpts, DeployerEvent,
@@ -212,9 +227,37 @@ let feed = client.deployers().feed(Chain::Solana, DeployerFeedOpts {
 }).await?;
 ```
 
-`tokens`, `activity` and `feed` are paginated through `pagination.next_cursor`.
+`tokens`, `activity`, `leaderboard` and `feed` are paginated through `pagination.next_cursor`. The
+feed also filters by `launchpad`, `min_kols`, `min_ath_usd`, `from` and `to`.
 
-For launches and migrations as they happen, build the frame with `DeployerSubscription`, send it on
+```rust
+use cabalspy::{AlmostBondedOpts, AlmostBondedSort, BestTokensOpts, DeployerHistoryOpts, DeployerStatsPeriod};
+
+// How the rating developed, with every tier change. Set `date` for the record of one past day.
+let history = client.deployers().history(Chain::Solana, "DEPLOYER_WALLET", DeployerHistoryOpts {
+    days: Some(90),
+    ..Default::default()
+}).await?;
+println!("{:?} tier changes", history.data.tier_changes.len());
+
+// Other dev wallets connected by their first funding. A strong hint, not proof.
+let linked = client.deployers().linked(Chain::Solana, "DEPLOYER_WALLET", None).await?;
+println!("{:?} linked wallets", linked.data.linked_count);
+
+// The best bonded tokens of good devs, and the numbers for a whole chain.
+let best = client.deployers().best_tokens(Chain::Solana, BestTokensOpts::default()).await?;
+let stats = client.deployers().stats(Chain::Solana, Some(DeployerStatsPeriod::D7)).await?;
+println!("{} tokens, chain bond rate {:?}%", best.data.tokens.len(), stats.data.bond_rate_pct);
+
+// Tokens about to complete their curve: Solana, BNB Chain and Robinhood Chain.
+let close = client.tokens().almost_bonded(Chain::Solana, AlmostBondedOpts {
+    min_progress: Some(90.0),
+    sort: Some(AlmostBondedSort::Eta),
+    ..Default::default()
+}).await?;
+```
+
+For launches, migrations and dev trades as they happen, build the frame with `DeployerSubscription`, send it on
 `client.websocket_url()` and read events with `DeployerStreamMessage::parse`:
 
 ```rust
@@ -232,8 +275,49 @@ if let Some(msg) = DeployerStreamMessage::parse(&frame) {
 }
 ```
 
-Each delivered stream event costs 1 credit, so filter with `events`, `min_tier` or `deployers`
-(a watch list of up to 500 wallets).
+Dev trades are only sent when you list `DeployerEvent::DevBuy` or `DevSell`; `min_value_usd` leaves
+out small ones. Each delivered stream event costs 1 credit, so filter with `events`, `min_tier`,
+`deployers` or `mints` (watch lists of up to 500 entries each).
+
+## Webhooks
+
+Get a signed HTTPS call when a dev launches a token, a token bonds, gets close to its bond or rugs,
+without an open connection. A delivered event costs 1 credit, managing webhooks is free. Needs your
+own API key; the demo key cannot use webhooks.
+
+```rust
+use cabalspy::{Chain, DeployerTier, WebhookCreate, WebhookEvent, WebhookStatus, WebhookUpdate};
+
+let hook = client.webhooks().create(WebhookCreate {
+    url: "https://yourapp.com/hooks/cabalspy".into(),
+    events: vec![WebhookEvent::Migration, WebhookEvent::Rug],
+    chains: vec![Chain::Solana],
+    min_tier: Some(DeployerTier::Good.into()),
+    ..Default::default()
+}).await?;
+let secret = hook.data.secret;   // shown only once, store it
+
+client.webhooks().test(&hook.data.id).await?;
+client.webhooks().update(&hook.data.id, WebhookUpdate {
+    status: Some(WebhookStatus::Paused),
+    ..Default::default()
+}).await?;
+```
+
+There are also `list`, `get` (with the last 50 deliveries), `delete` and `rotate_secret`. `create`,
+`delete` and `test` are not repeated after a timeout or a server error, because the first request may
+have worked.
+
+Check every call before you trust it. Pass the raw body, exactly as received:
+
+```rust
+use cabalspy::{verify_webhook_signature, DeployerWebhookEvent, WEBHOOK_TOLERANCE};
+
+// timestamp: X-CabalSpy-Timestamp header, signature: X-CabalSpy-Signature header
+verify_webhook_signature(body, timestamp, signature, &secret, WEBHOOK_TOLERANCE)?;
+let event = DeployerWebhookEvent::parse(body)?;
+println!("{:?} {:?}", event.event, event.data.token.mint);   // event.id stays the same on a retry
+```
 
 ## Polling a token's trades
 
@@ -270,7 +354,7 @@ match client.wallets().tracker(Chain::Solana, addr, None).await {
 
 Every API error carries `.code()`, `.request_id()`, `.parameter()`, `.allowed()` and `.rate_limit()`.
 `429` (except `DemoLimit`), `5xx` and network failures are retried with exponential backoff and jitter; a server-sent
-`Retry-After` wins over the SDK's own timing.
+`Retry-After` wins over the SDK's own timing. Rate limits are per second.
 
 ## Timestamps
 
@@ -304,7 +388,9 @@ println!("{} {:?}", env.status, env.rate_limit.remaining);
 
 ## Status
 
-REST is complete. The websocket gateway is not wrapped yet; until it is, connect to
+Every documented endpoint of the CabalSpy v1 REST API and the deployer webhooks are wrapped.
+
+Not in the crate: the CabalSpy ID endpoints and the websocket streams. For the streams, connect to
 `client.websocket_url()` with `tokio-tungstenite` and send
 `{"op":"subscribe","stream":"tx","blockchain":"solana","type":"kol"}`. For the deployer stream,
 `DeployerSubscription` and `DeployerStreamMessage` build and parse the messages for you.
@@ -326,15 +412,15 @@ you can query either or merge them.
 ### What does bundle detection do?
 
 On Solana, KOL wallets often buy through Jito bundles together with side wallets they control, which
-hides the true size of a position. The bundle endpoint groups those wallets, reports a confidence
-score and exposes the evidence: fee match, block index, adjacency to the KOL transaction.
+hides the true size of a position. The bundle endpoint groups those wallets, says how sure the
+detection is (`low`, `medium`, `high` or `verified`) and exposes the evidence: fee match, block index, adjacency to the KOL transaction.
 
 ### What is a token deployer tier?
 
 A grade for the wallet that created a token, from how many of its launchpad tokens migrated (bonded)
-overall and over the last 10. `Elite` needs 5 or more migrations with both rates at 40% or more;
-`Cold` launched 3 or more times without meeting any bar. Tokens bonded the moment they launch do not
-count, so they cannot inflate the rate. Full rules at
+overall and over the last 10, and from how many rugged. Every bond proven on chain counts, however
+fast it was. `Elite` needs 5 or more migrations with both rates at 40% or more and a record without a
+single rug; `Rugger` rugged more than 75% of all launches. Full rules at
 [docs.cabalspy.xyz/deployer-profile](https://docs.cabalspy.xyz/deployer-profile#deployer-tiers).
 
 ### Which async runtime does this need?
@@ -349,6 +435,7 @@ dependency and cross compilation stays simple.
 ## Related
 
 - [SDK overview](https://www.cabalspy.xyz/sdks/) on cabalspy.xyz · [KOL API](https://www.cabalspy.xyz/kol-api/) · [Smart Money API](https://www.cabalspy.xyz/smart-money-api/) · [use cases](https://www.cabalspy.xyz/use-cases/)
+- [Deployer API](https://docs.cabalspy.xyz/deployer-profile) · [CabalSpy ID](https://docs.cabalspy.xyz/cabalspy-id)
 - SDKs: [TypeScript](https://www.npmjs.com/package/cabalspy) · [Python](https://pypi.org/project/cabalspy/) · [Rust](https://crates.io/crates/cabalspy)
 - x402 clients (pay per request, no API key): [TypeScript](https://www.npmjs.com/package/cabalspy-x402) · [Python](https://pypi.org/project/cabalspy-x402/)
 - [MCP server](https://www.cabalspy.xyz/mcp/) — for Claude, Cursor and VS Code

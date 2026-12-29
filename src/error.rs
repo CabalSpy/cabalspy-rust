@@ -35,7 +35,7 @@ pub struct ApiErrorBody {
 pub struct RateLimit {
     pub limit: Option<u64>,
     pub remaining: Option<u64>,
-    /// Unix seconds at which the current minute window resets.
+    /// Unix seconds at which the current window resets. Limits are per second.
     pub reset: Option<u64>,
 }
 
@@ -57,7 +57,7 @@ pub enum Error {
     #[error("insufficient credits: {}", body.message)]
     InsufficientCredits { body: ApiErrorBody, rate_limit: RateLimit },
 
-    /// 404 — `wallet_not_found` or `token_not_found`.
+    /// 404 — `wallet_not_found`, `token_not_found`, `deployer_not_found` or `webhook_not_found`.
     #[error("not found: {}", body.message)]
     NotFound { body: ApiErrorBody, rate_limit: RateLimit },
 
