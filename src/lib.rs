@@ -2,7 +2,7 @@
 //!
 //! Official Rust client for the [CabalSpy API](https://docs.cabalspy.xyz): a realtime
 //! multichain data layer for labeled wallets, covering Solana, Base, BNB Chain,
-//! Ethereum and Robinhood Chain.
+//! Ethereum, Robinhood Chain and Elysium.
 //!
 //! Track what Key Opinion Leaders, smart money wallets and whales are actually
 //! buying, with PnL, holder data, cluster signals and bundle detection, and

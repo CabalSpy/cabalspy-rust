@@ -8,7 +8,7 @@ Track what Key Opinion Leaders, smart money wallets and whales are actually buyi
 
 ```toml
 [dependencies]
-cabalspy = "0.6"
+cabalspy = { git = "https://github.com/CabalSpy/cabalspy-rust" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -84,12 +84,12 @@ Impossible combinations are rejected before a request goes out, so a mistake cos
 
 ```rust
 let result = client.wallets().list(Chain::Eth, WalletType::Whale, None, None).await;
-// Err(Error::InvalidRequest { message: "eth has no whale wallets; it supports: kol" })
+// Err(Error::InvalidRequest { message: "eth has no whale wallets; it supports: kol, smart" })
 ```
 
 ### KOL tracking API for Solana
 
-The deepest coverage of the five. Solana is the only chain with `WalletType::Whale`, live market cap,
+The deepest coverage of the six. Solana is the only chain with `WalletType::Whale`, live market cap,
 pump.fun bonding curve progress, and the bundle endpoint that detects KOL wallets buying through Jito
 bundles alongside side wallets they control.
 
