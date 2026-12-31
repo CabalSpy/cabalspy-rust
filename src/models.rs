@@ -105,6 +105,12 @@ impl Chain {
     pub fn has_deployers(self) -> bool {
         DEPLOYER_CHAINS.contains(&self)
     }
+
+    /// Whether the sniper endpoints, stream and webhooks cover this chain.
+    /// True for every chain except Elysium.
+    pub fn has_snipers(self) -> bool {
+        crate::snipers::SNIPER_CHAINS.contains(&self)
+    }
 }
 
 /// The chains the deployer endpoints and the deployer stream cover.

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0 — unreleased
+
+The Sniper API: wallets whose first buy of a token lands within 3 seconds of its first trade, on Solana,
+BNB Chain, Base, Ethereum and Robinhood Chain. Tracking started on 2026-12-29.
+
+New:
+
+- `client.snipers()`: `leaderboard`, `profile`, `snipes`, `activity`, `calendar`, `linked` and `stats`
+- `Tokens::snipers`, `first_buyers`, `sniper_chart` and `snipers_batch`
+- `Deployers::snipers`: wallets that snipe a dev again and again
+- `Wallets::classify`: is a wallet a sniper, KOL, smart money wallet or deployer, up to 100 per request
+- Sniper stream: `SniperSubscription` builds the frames, `SniperStreamMessage::parse` reads the events
+- Webhooks of type `WebhookType::Sniper` follow one wallet: set `webhook_type` and `address` in `WebhookCreate`,
+  and read the calls with `SniperWebhookEvent::parse`
+- `Chain::has_snipers` and `SNIPER_CHAINS`
+
+Changed:
+
+- `WebhookEvent` has four more variants, and `WebhookCreate`, `WebhookUpdate` and `Webhook` have new fields.
+  Code that matches every variant or sets every field needs an update
+
 ## 0.7.0 — 2026-12-29
 
 Everything the deployer API offers today, webhooks, and corrected texts.

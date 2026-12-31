@@ -9,7 +9,10 @@
 //! check the token deployer behind a launch: tier, bond rate, rugs, dev sells
 //! and creator fees.
 //!
-//! The crate wraps the REST API and the deployer webhooks. It does not open
+//! It also follows the snipers that buy a token within 3 seconds of its first
+//! trade, see [`snipers`].
+//!
+//! The crate wraps the REST API and the webhooks. It does not open
 //! websocket streams, see [`stream`].
 //!
 //! ```no_run
@@ -157,6 +160,7 @@
 pub mod client;
 pub mod error;
 pub mod models;
+pub mod snipers;
 pub mod stream;
 pub mod webhooks;
 
@@ -194,11 +198,27 @@ pub use models::{
     DeployerTierChange, DevHolding, DevTrade, LaunchMultiples, LaunchpadStats, LinkedDeployer,
     LinkedDeployersResponse, LinkedFunding, LinkedGroup, ALMOST_BONDED_CHAINS, CALL_CHAINS,
 };
+pub use snipers::{
+    CLASSIFY_MAX_ADDRESSES, ClassifyWalletsResponse, DeployerSniper, DeployerSnipersResponse, FirstBuyerRole,
+    FirstBuyersOpts, FirstBuyersResponse, FirstBuyersSummary, LinkedSniper, LinkedSnipersResponse,
+    SNIPERS_BATCH_MAX_MINTS, SNIPER_CHAINS, SNIPER_STREAM_MAX_LIST, Snipe, SnipeEntry, SnipeHolding, SnipePnl,
+    SnipeResult, SnipeTiming, SnipeTotals, SnipedDeployer, SnipedToken, SniperActivityEvent,
+    SniperActivityOpts, SniperActivityResponse, SniperActivityType, SniperBehaviour, SniperBuySize,
+    SniperCalendarDay, SniperCalendarResponse, SniperChartInterval, SniperChartPoint, SniperChartResponse,
+    SniperClass, SniperCoverage, SniperDayResult, SniperDeployerSplit, SniperDistribution, SniperEvent,
+    SniperGroupStats, SniperHighlights, SniperHoldTimes, SniperIdentity, SniperLaunchpadSplit,
+    SniperLeaderboardEntry, SniperLeaderboardOpts, SniperLeaderboardResponse, SniperPerformance, SniperPeriod,
+    SniperProfileResponse, SniperSort, SniperSpeed, SniperStatsResponse, SniperStatus, SniperStreamData,
+    SniperStreamMessage, SniperStreamStats, SniperSubscription, SniperSummary, SniperTokenRef, SniperTrade,
+    SniperWalletInfo, SniperWebhookEvent, Snipers, SnipesOpts, SnipesResponse, SnipesSort, TokenFirstBuyer,
+    TokenSniper, TokenSniperSummary, TokenSnipersBatchItem, TokenSnipersBatchResponse, TokenSnipersOpts,
+    TokenSnipersResponse, TokenSnipersSort, WalletClassification,
+};
 pub use stream::{DeployerSubscription, DEPLOYER_STREAM_MAX_MINTS, DEPLOYER_STREAM_MAX_WALLETS};
 pub use webhooks::{
     verify_webhook_signature, DeployerWebhookData, DeployerWebhookEvent, Webhook, WebhookCreate, WebhookDeleted,
     WebhookDelivery, WebhookEvent, WebhookList, WebhookMinTier, WebhookSignatureError, WebhookStatus,
-    WebhookUpdate, Webhooks, WEBHOOK_MAX_DEPLOYERS, WEBHOOK_TOLERANCE,
+    WebhookType, WebhookUpdate, Webhooks, WEBHOOK_MAX_DEPLOYERS, WEBHOOK_TOLERANCE,
 };
 
 /// Parses a timestamp from a response body into Unix seconds, always as UTC.

@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::error::{error_from_body, error_from_status, ApiErrorBody, Error, RateLimit, Result};
 use crate::models::*;
+use crate::snipers::Snipers;
 use crate::webhooks::Webhooks;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.cabalspy.xyz/v1";
@@ -22,16 +23,16 @@ pub const BATCH_MAX_ADDRESSES: usize = 100;
 const SDK_USER_AGENT: &str = concat!("cabalspy-rust/", env!("CARGO_PKG_VERSION"));
 
 /// A list of query parameters, built as owned strings.
-type Query = Vec<(String, String)>;
+pub(crate) type Query = Vec<(String, String)>;
 
 /// Adds a parameter when the value is present.
-fn push_opt<T: ToString>(query: &mut Query, key: &str, value: Option<T>) {
+pub(crate) fn push_opt<T: ToString>(query: &mut Query, key: &str, value: Option<T>) {
     if let Some(value) = value {
         query.push((key.to_string(), value.to_string()));
     }
 }
 
-fn push<T: ToString>(query: &mut Query, key: &str, value: T) {
+pub(crate) fn push<T: ToString>(query: &mut Query, key: &str, value: T) {
     query.push((key.to_string(), value.to_string()));
 }
 
@@ -277,6 +278,9 @@ impl CabalSpy {
     }
     pub fn deployers(&self) -> Deployers<'_> {
         Deployers { client: self }
+    }
+    pub fn snipers(&self) -> Snipers<'_> {
+        Snipers { client: self }
     }
     pub fn webhooks(&self) -> Webhooks<'_> {
         Webhooks { client: self }
@@ -796,7 +800,7 @@ impl System<'_> {
 /// Wallet endpoints.
 #[derive(Debug)]
 pub struct Wallets<'a> {
-    client: &'a CabalSpy,
+    pub(crate) client: &'a CabalSpy,
 }
 
 impl Wallets<'_> {
@@ -996,7 +1000,7 @@ fn token_query(chain: Chain, mint: &str, opts: &TokenOpts) -> Result<Query> {
 /// Token endpoints.
 #[derive(Debug)]
 pub struct Tokens<'a> {
-    client: &'a CabalSpy,
+    pub(crate) client: &'a CabalSpy,
 }
 
 impl Tokens<'_> {
@@ -1375,7 +1379,7 @@ impl Calls<'_> {
 /// To look up the deployer of one token, use [`Tokens::deployer`].
 #[derive(Debug)]
 pub struct Deployers<'a> {
-    client: &'a CabalSpy,
+    pub(crate) client: &'a CabalSpy,
 }
 
 impl Deployers<'_> {
@@ -1768,6 +1772,86 @@ mod tests {
                 "GET /v1/deployers/leaderboard?blockchain=solana&cursor=c1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn sniper_routes_send_the_documented_parameters() {
+        use crate::snipers::*;
+        let (client, server) = mock(vec![(200, EMPTY); 13]).await;
+        let snipers = client.snipers();
+        let opts = SniperLeaderboardOpts {
+            period: Some(SniperPeriod::D7),
+            sort: Some(SniperSort::WinRate),
+            min_snipes: Some(20),
+            exclude_kol: Some(true),
+            limit: Some(5),
+            ..Default::default()
+        };
+        snipers.leaderboard(Chain::Solana, opts).await.unwrap();
+        snipers.profile(Chain::Bnb, "W", Some(SniperPeriod::All)).await.unwrap();
+        let opts = SnipesOpts {
+            status: Some(SniperStatus::SoldAll),
+            entry_class: Some(SniperClass::Block0),
+            sort: Some(SnipesSort::Pnl),
+            include_trades: true,
+            ..Default::default()
+        };
+        snipers.snipes(Chain::Solana, "W", opts).await.unwrap();
+        let opts = SniperActivityOpts {
+            mint: Some("M".into()),
+            event_type: Some(SniperActivityType::SniperExit),
+            min_value_usd: Some(100.0),
+            confirmed_only: Some(true),
+            ..Default::default()
+        };
+        snipers.activity(Chain::Rh, opts).await.unwrap();
+        snipers.calendar(Chain::Eth, "W", Some("2026-12-29"), None).await.unwrap();
+        snipers.linked(Chain::Base, "W", Some(5), None).await.unwrap();
+        snipers.stats(Chain::Solana, Some(SniperPeriod::D1)).await.unwrap();
+        let tokens = client.tokens();
+        let opts = TokenSnipersOpts { sort: Some(TokenSnipersSort::Hold), cursor: Some("c".into()), ..Default::default() };
+        tokens.snipers(Chain::Solana, "M", opts).await.unwrap();
+        let opts = FirstBuyersOpts { role: Some(FirstBuyerRole::SameBlockGroup), ..Default::default() };
+        tokens.first_buyers(Chain::Solana, "M", opts).await.unwrap();
+        tokens.sniper_chart(Chain::Solana, "M", Some(SniperChartInterval::M1)).await.unwrap();
+        tokens.snipers_batch(Chain::Solana, &["M1", "M2"]).await.unwrap();
+        client.deployers().snipers(Chain::Solana, "D", None, Some("c")).await.unwrap();
+        client.wallets().classify(Chain::Bnb, &["W"]).await.unwrap();
+        let seen = server.await.unwrap();
+        let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /v1/snipers/leaderboard?blockchain=solana&period=7d&sort=win_rate&min_snipes=20&exclude_kol=true&limit=5",
+                "GET /v1/snipers/profile?blockchain=bnb&address=W&period=all",
+                "GET /v1/snipers/snipes?blockchain=solana&address=W&status=sold_all&class=block_0&sort=pnl&include=trades",
+                "GET /v1/snipers/activity?blockchain=rh&mint=M&type=sniper_exit&min_value_usd=100&confirmed_only=true",
+                "GET /v1/snipers/calendar?blockchain=eth&address=W&from=2026-12-29",
+                "GET /v1/snipers/linked?blockchain=base&address=W&limit=5",
+                "GET /v1/snipers/stats?blockchain=solana&period=1d",
+                "GET /v1/tokens/snipers?blockchain=solana&mint=M&sort=hold&cursor=c",
+                "GET /v1/tokens/first-buyers?blockchain=solana&mint=M&role=same_block_group",
+                "GET /v1/tokens/snipers/chart?blockchain=solana&mint=M&interval=1m",
+                "POST /v1/tokens/snipers/batch",
+                "GET /v1/deployers/snipers?blockchain=solana&address=D&cursor=c",
+                "POST /v1/wallets/classify",
+            ]
+        );
+        assert_eq!(seen[10].1, r#"{"blockchain":"solana","mints":["M1","M2"]}"#);
+        assert_eq!(seen[12].1, r#"{"addresses":["W"],"blockchain":"bnb"}"#);
+    }
+
+    #[tokio::test]
+    async fn impossible_sniper_requests_never_leave() {
+        let client = CabalSpy::builder().api_key("test").base_url("http://127.0.0.1:9").max_retries(0).build().unwrap();
+        fn local<T>(result: Result<T>) -> bool {
+            matches!(result, Err(Error::InvalidRequest { .. }))
+        }
+        assert!(local(client.snipers().stats(Chain::Elysium, None).await));
+        assert!(local(client.snipers().profile(Chain::Elysium, "W", None).await));
+        assert!(local(client.tokens().snipers_batch(Chain::Solana, &[]).await));
+        assert!(local(client.tokens().snipers_batch(Chain::Solana, &["M"; 51]).await));
+        assert!(local(client.wallets().classify(Chain::Solana, &["W"; 101]).await));
     }
 
     #[tokio::test]

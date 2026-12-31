@@ -1,4 +1,4 @@
-# CabalSpy Rust SDK: KOL, smart money and token deployer tracking API
+# CabalSpy Rust SDK: KOL, smart money, token deployer and sniper tracking API
 
 Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium**.
 
@@ -6,7 +6,9 @@ Track what Key Opinion Leaders, smart money wallets and whales are actually buyi
 
 Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees.
 
-The crate wraps the REST API and the deployer webhooks. It does **not** open websocket streams, see [Status](#status).
+Follow the snipers that buy a token within 3 seconds of its first trade: their speed, PnL, holdings and every exit.
+
+The crate wraps the REST API and the webhooks. It does **not** open websocket streams, see [Status](#status).
 
 **What you can build with it:** copy-trading bots, dev checkers and new-launch snipers, KOL leaderboards, memecoin alert systems, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
 
@@ -141,8 +143,8 @@ let volume = client.transactions()
 
 ### KOL tracking API for Elysium
 
-Elysium, the Hyperliquid L2, carries `Kol` and `Smart` wallets, denominated in HYPE. Calls and
-deployers do not cover it.
+Elysium, the Hyperliquid L2, carries `Kol` and `Smart` wallets, denominated in HYPE. Calls,
+deployers and snipers do not cover it.
 
 > **Market cap and unrealized PnL**
 >
@@ -279,6 +281,73 @@ Dev trades are only sent when you list `DeployerEvent::DevBuy` or `DevSell`; `mi
 out small ones. Each delivered stream event costs 1 credit, so filter with `events`, `min_tier`,
 `deployers` or `mints` (watch lists of up to 500 entries each).
 
+## Snipers
+
+A sniper is a wallet whose first buy of a token lands within 3 seconds of the token's first trade (on
+Ethereum: in the launch block) and is worth at least $1. Every later trade of the wallet in that token
+is tracked too. Covers `Solana`, `Bnb`, `Base`, `Eth` and `Rh`. Tracking started on 2026-12-29, so longer
+periods only hold data since then.
+
+```rust
+use cabalspy::{Chain, FirstBuyersOpts, SniperActivityOpts, SniperActivityType, SniperChartInterval,
+               SniperLeaderboardOpts, SniperPeriod, SnipesOpts, SniperStatus, TokenSnipersOpts};
+
+// The best snipers this week, without KOL wallets.
+let board = client.snipers().leaderboard(Chain::Solana, SniperLeaderboardOpts {
+    period: Some(SniperPeriod::D7),
+    min_snipes: Some(20),
+    exclude_kol: Some(true),
+    ..Default::default()
+}).await?;
+
+// How does one of them work, and what is it still holding?
+let profile = client.snipers().profile(Chain::Solana, "SNIPER_WALLET", None).await?;
+println!("{:?}s after launch", profile.data.speed.median_entry_seconds);
+let open = client.snipers().snipes(Chain::Solana, "SNIPER_WALLET", SnipesOpts {
+    status: Some(SniperStatus::Holding),
+    ..Default::default()
+}).await?;
+let days = client.snipers().calendar(Chain::Solana, "SNIPER_WALLET", None, None).await?;
+let linked = client.snipers().linked(Chain::Solana, "SNIPER_WALLET", None, None).await?;
+
+// Who sniped this token, and how much do they still hold?
+let token = client.tokens().snipers(Chain::Solana, "TOKEN_MINT", TokenSnipersOpts::default()).await?;
+println!("{:?} snipers hold {:?}%", token.data.summary.snipers_total, token.data.summary.held_supply_pct);
+let buyers = client.tokens().first_buyers(Chain::Solana, "TOKEN_MINT", FirstBuyersOpts::default()).await?;
+let chart = client.tokens().sniper_chart(Chain::Solana, "TOKEN_MINT", Some(SniperChartInterval::M1)).await?;
+
+// Exits above $100, many tokens or wallets at once, and the wallets that follow one dev.
+let exits = client.snipers().activity(Chain::Solana, SniperActivityOpts {
+    event_type: Some(SniperActivityType::SniperExit),
+    min_value_usd: Some(100.0),
+    ..Default::default()
+}).await?;
+let summaries = client.tokens().snipers_batch(Chain::Solana, &["MINT_1", "MINT_2"]).await?;
+let kinds = client.wallets().classify(Chain::Solana, &["WALLET_1", "WALLET_2"]).await?;
+let fans = client.deployers().snipers(Chain::Solana, "DEPLOYER_WALLET", None, None).await?;
+```
+
+There is also `snipers().stats` for a whole chain. `confirmed_sniper` means at least 10 snipes at 10
+different devs within 30 days. PnL is proceeds minus invested of the tracked trades; `None` means not known.
+
+For events as they happen, build the frame with `SniperSubscription` and read events with
+`SniperStreamMessage::parse`. The events are `Snipe`, `SniperBuy`, `SniperSell` and `SniperExit`:
+
+```rust
+use cabalspy::{SniperEvent, SniperSubscription};
+
+let subscribe = SniperSubscription {
+    chain: Some(Chain::Solana),            // None for sniper.*, every chain
+    events: vec![SniperEvent::SniperExit],
+    confirmed_only: Some(true),
+    min_value_usd: Some(100.0),
+    ..Default::default()
+}.subscribe_message()?;
+```
+
+More filters: `wallets`, `mints`, `deployers` (up to 500 each), `max_entry_seconds` and `min_win_rate`. Each
+delivered event costs 1 credit, and without filters Solana sends about 15 to 20 events per second.
+
 ## Webhooks
 
 Get a signed HTTPS call when a dev launches a token, a token bonds, gets close to its bond or rugs,
@@ -300,6 +369,21 @@ let secret = hook.data.secret;   // shown only once, store it
 client.webhooks().test(&hook.data.id).await?;
 client.webhooks().update(&hook.data.id, WebhookUpdate {
     status: Some(WebhookStatus::Paused),
+    ..Default::default()
+}).await?;
+```
+
+To follow the trades of one sniper wallet, create a webhook of type `Sniper`. The type cannot be changed
+later. Read its calls with `SniperWebhookEvent::parse`.
+
+```rust
+use cabalspy::WebhookType;
+
+client.webhooks().create(WebhookCreate {
+    url: "https://yourapp.com/hooks/cabalspy".into(),
+    webhook_type: WebhookType::Sniper,
+    address: Some("SNIPER_WALLET".into()),
+    events: vec![WebhookEvent::Snipe, WebhookEvent::SniperExit],   // empty for all four
     ..Default::default()
 }).await?;
 ```
@@ -388,12 +472,13 @@ println!("{} {:?}", env.status, env.rate_limit.remaining);
 
 ## Status
 
-Every documented endpoint of the CabalSpy v1 REST API and the deployer webhooks are wrapped.
+Every documented endpoint of the CabalSpy v1 REST API and the webhooks are wrapped.
 
 Not in the crate: the CabalSpy ID endpoints and the websocket streams. For the streams, connect to
 `client.websocket_url()` with `tokio-tungstenite` and send
 `{"op":"subscribe","stream":"tx","blockchain":"solana","type":"kol"}`. For the deployer stream,
-`DeployerSubscription` and `DeployerStreamMessage` build and parse the messages for you.
+`DeployerSubscription` and `DeployerStreamMessage` build and parse the messages for you, for the sniper
+stream `SniperSubscription` and `SniperStreamMessage`.
 
 ## FAQ
 

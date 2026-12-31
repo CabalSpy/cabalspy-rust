@@ -1,8 +1,11 @@
-//! Deployer webhooks: manage them, and check that an incoming call is genuine.
+//! Webhooks: manage them, and check that an incoming call is genuine.
 //!
 //! A webhook is a signed HTTPS call to your own address when a dev launches a
 //! token, a token bonds, gets close to its bond or rugs. Each delivered event
 //! costs 1 credit; managing webhooks and tests are free.
+//!
+//! A webhook of type [`WebhookType::Sniper`] follows the trades of one sniper
+//! wallet instead. Read its calls with [`crate::SniperWebhookEvent::parse`].
 //!
 //! ```
 //! use cabalspy::{verify_webhook_signature, DeployerWebhookEvent, WebhookEvent, WEBHOOK_TOLERANCE};
@@ -35,6 +38,7 @@ use thiserror::Error as ThisError;
 
 use crate::client::{check_deployer_chain, check_min_tier, CabalSpy};
 use crate::error::{Error, Result};
+use crate::snipers::check_sniper_chain;
 use crate::models::{
     lenient, lenient_i64, lenient_vec, null_as_default, Chain, DeployerCard, DeployerTier, DeployerToken, Envelope,
 };
@@ -45,7 +49,34 @@ pub const WEBHOOK_MAX_DEPLOYERS: usize = 500;
 /// The recommended age limit for [`verify_webhook_signature`]: 5 minutes.
 pub const WEBHOOK_TOLERANCE: Duration = Duration::from_secs(300);
 
-/// An event a webhook can send.
+/// What a webhook follows. It cannot be changed later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookType {
+    /// Launches, bonds and rugs of token deployers.
+    #[default]
+    Deployer,
+    /// Every trade of one sniper wallet.
+    Sniper,
+}
+
+impl WebhookType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WebhookType::Deployer => "deployer",
+            WebhookType::Sniper => "sniper",
+        }
+    }
+}
+
+impl fmt::Display for WebhookType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An event a webhook can send. The first four are for deployer webhooks, the
+/// others for sniper webhooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebhookEvent {
@@ -58,15 +89,37 @@ pub enum WebhookEvent {
     AlmostBonded,
     /// 90% or more of a token's rise is gone in one step.
     Rug,
+    /// The first buy of a sniper in a token.
+    Snipe,
+    /// A sniper buys the token again.
+    SniperBuy,
+    /// A sniper sells a part.
+    SniperSell,
+    /// A sniper sold everything.
+    SniperExit,
 }
 
 impl WebhookEvent {
+    /// The webhook type that sends this event.
+    pub fn webhook_type(self) -> WebhookType {
+        match self {
+            WebhookEvent::Launch | WebhookEvent::Migration | WebhookEvent::AlmostBonded | WebhookEvent::Rug => {
+                WebhookType::Deployer
+            }
+            _ => WebhookType::Sniper,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             WebhookEvent::Launch => "launch",
             WebhookEvent::Migration => "migration",
             WebhookEvent::AlmostBonded => "almost_bonded",
             WebhookEvent::Rug => "rug",
+            WebhookEvent::Snipe => "snipe",
+            WebhookEvent::SniperBuy => "sniper_buy",
+            WebhookEvent::SniperSell => "sniper_sell",
+            WebhookEvent::SniperExit => "sniper_exit",
         }
     }
 }
@@ -124,9 +177,15 @@ impl From<DeployerTier> for WebhookMinTier {
 pub struct WebhookCreate {
     /// Your address: https on the standard port, with a public domain name.
     pub url: String,
-    /// Empty for the server default, migrations.
+    /// Default `Deployer`.
+    pub webhook_type: WebhookType,
+    /// The wallet a `Sniper` webhook follows, exactly one. Only for that type.
+    pub address: Option<String>,
+    /// Empty for the server default: migrations, or all four events of a
+    /// `Sniper` webhook.
     pub events: Vec<WebhookEvent>,
-    /// Empty for the server default, Solana.
+    /// Empty for the server default: Solana, or every EVM chain with sniper data
+    /// when `address` is a 0x address.
     pub chains: Vec<Chain>,
     /// `None` for every deployer.
     pub min_tier: Option<WebhookMinTier>,
@@ -140,6 +199,8 @@ pub struct WebhookCreate {
 #[derive(Debug, Clone, Default)]
 pub struct WebhookUpdate {
     pub url: Option<String>,
+    /// Another wallet for a `Sniper` webhook.
+    pub address: Option<String>,
     pub events: Option<Vec<WebhookEvent>>,
     pub chains: Option<Vec<Chain>>,
     pub min_tier: Option<WebhookMinTier>,
@@ -161,6 +222,12 @@ impl WebhookUpdate {
                 return Err(invalid("url must not be empty"));
             }
             body.insert("url".into(), json!(url));
+        }
+        if let Some(address) = self.address {
+            if address.trim().is_empty() {
+                return Err(invalid("address must not be empty"));
+            }
+            body.insert("address".into(), json!(address));
         }
         if let Some(events) = self.events {
             body.insert("events".into(), json!(events));
@@ -211,8 +278,26 @@ impl WebhookCreate {
         fn some<T>(list: Vec<T>) -> Option<Vec<T>> {
             (!list.is_empty()).then_some(list)
         }
-        WebhookUpdate {
+        let kind = self.webhook_type;
+        if let Some(event) = self.events.iter().find(|e| e.webhook_type() != kind) {
+            return Err(invalid(format!("{event} is not an event of a {kind} webhook")));
+        }
+        if kind == WebhookType::Sniper {
+            if self.address.is_none() {
+                return Err(invalid("a sniper webhook needs the address of one wallet"));
+            }
+            if self.min_tier.is_some() || !self.deployers.is_empty() {
+                return Err(invalid("min_tier and deployers are not used by sniper webhooks"));
+            }
+            for chain in &self.chains {
+                check_sniper_chain(*chain)?;
+            }
+        } else if self.address.is_some() {
+            return Err(invalid("address is only used by sniper webhooks"));
+        }
+        let mut body = WebhookUpdate {
             url: Some(self.url),
+            address: self.address,
             events: some(self.events),
             chains: some(self.chains),
             min_tier: self.min_tier,
@@ -220,7 +305,11 @@ impl WebhookCreate {
             label: self.label,
             status: None,
         }
-        .into_body()
+        .into_body()?;
+        if kind != WebhookType::Deployer {
+            body["type"] = json!(kind);
+        }
+        Ok(body)
     }
 }
 
@@ -229,6 +318,8 @@ impl WebhookCreate {
 pub struct Webhook {
     #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
+    #[serde(rename = "type", default, deserialize_with = "lenient")]
+    pub webhook_type: Option<WebhookType>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -245,6 +336,9 @@ pub struct Webhook {
     /// Empty for every deployer.
     #[serde(default, deserialize_with = "null_as_default")]
     pub deployers: Vec<String>,
+    /// The wallet a `Sniper` webhook follows.
+    #[serde(default)]
+    pub address: Option<String>,
     /// The signing secret. Only [`Webhooks::create`] and
     /// [`Webhooks::rotate_secret`] return it, so store it. `Debug` hides it.
     #[serde(default)]
@@ -262,6 +356,7 @@ impl fmt::Debug for Webhook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Webhook")
             .field("id", &self.id)
+            .field("webhook_type", &self.webhook_type)
             .field("label", &self.label)
             .field("url", &self.url)
             .field("status", &self.status)
@@ -269,6 +364,7 @@ impl fmt::Debug for Webhook {
             .field("chains", &self.chains)
             .field("min_tier", &self.min_tier)
             .field("deployers", &self.deployers)
+            .field("address", &self.address)
             .field("secret", &self.secret.as_ref().map(|_| "***"))
             .field("recent_deliveries", &self.recent_deliveries)
             .field("extra", &self.extra)
@@ -326,7 +422,7 @@ pub struct DeployerWebhookData {
     pub extra: HashMap<String, Value>,
 }
 
-/// The body of a webhook call. Check it with [`verify_webhook_signature`]
+/// The body of a deployer webhook call. Check it with [`verify_webhook_signature`]
 /// before you trust it.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DeployerWebhookEvent {
@@ -450,7 +546,7 @@ fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Deployer webhooks on your account, at most 10. Solana, BNB Chain, Base,
+/// Webhooks on your account, at most 10. Solana, BNB Chain, Base,
 /// Ethereum and Robinhood Chain. Needs your own API key, the public demo key
 /// cannot use them.
 ///
@@ -635,6 +731,31 @@ mod tests {
             assert!(webhook_path(bad, "").is_err(), "{bad}");
         }
         assert_eq!(webhook_path("wh_1-a", "/test").unwrap(), "/webhooks/wh_1-a/test");
+    }
+
+    #[test]
+    fn sniper_webhooks_follow_one_wallet() {
+        let base = || WebhookCreate {
+            url: "https://a.example/h".into(),
+            webhook_type: WebhookType::Sniper,
+            address: Some("W".into()),
+            ..Default::default()
+        };
+        let create = WebhookCreate { events: vec![WebhookEvent::SniperExit], ..base() };
+        assert_eq!(
+            create.into_body().unwrap(),
+            json!({ "type": "sniper", "url": "https://a.example/h", "address": "W", "events": ["sniper_exit"] })
+        );
+        assert!(WebhookCreate { address: None, ..base() }.into_body().is_err());
+        assert!(WebhookCreate { events: vec![WebhookEvent::Rug], ..base() }.into_body().is_err());
+        assert!(WebhookCreate { min_tier: Some(WebhookMinTier::All), ..base() }.into_body().is_err());
+        assert!(WebhookCreate { webhook_type: WebhookType::Deployer, ..base() }.into_body().is_err());
+
+        let hook: Webhook =
+            serde_json::from_str(r#"{"id": "wh_1", "type": "sniper", "address": "W", "events": ["snipe"]}"#).unwrap();
+        assert_eq!(hook.webhook_type, Some(WebhookType::Sniper));
+        assert_eq!(hook.address.as_deref(), Some("W"));
+        assert_eq!(hook.events, vec![WebhookEvent::Snipe]);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 [package]
 name = "cabalspy"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.75"
-description = "KOL, smart money and token deployer tracking API for Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium. REST client: KOL trades, whale wallets, copy-trading signals, bundle detection, token holders, PnL, dev checks with deployer tier, bond rate and rugs, and webhooks."
+description = "KOL, smart money and token deployer tracking API for Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium. REST client: KOL trades, whale wallets, copy-trading signals, bundle detection, token holders, PnL, dev checks with deployer tier, bond rate and rugs, sniper wallets, and webhooks."
 license = "MIT"
 readme = "README.md"
 homepage = "https://www.cabalspy.xyz/sdks/"
