@@ -346,7 +346,7 @@ let subscribe = SniperSubscription {
 ```
 
 More filters: `wallets`, `mints`, `deployers` (up to 500 each), `max_entry_seconds` and `min_win_rate`. Each
-delivered event costs 1 credit, and without filters Solana sends about 15 to 20 events per second.
+delivered event costs 1 credit, and without filters Solana sends about 6 to 10 events per second.
 
 ## Webhooks
 

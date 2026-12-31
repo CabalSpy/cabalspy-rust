@@ -642,6 +642,9 @@ pub struct SniperProfileResponse {
     pub wallet: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub period: Option<SniperPeriod>,
+    /// When this profile was calculated. For very active wallets up to a few hours old.
+    #[serde(default)]
+    pub generated_at: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub summary: SniperSummary,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -1840,7 +1843,7 @@ impl Wallets<'_> {
 ///
 /// One subscription per channel: subscribing to the same channel again replaces
 /// its filters. Each delivered event costs 1 credit, and without filters Solana
-/// sends about 15 to 20 events per second, so set a filter.
+/// sends about 6 to 10 events per second, so set a filter.
 ///
 /// ```
 /// use cabalspy::{Chain, SniperEvent, SniperSubscription};
