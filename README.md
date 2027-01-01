@@ -442,6 +442,21 @@ let page = client.tokens()
 Market cap and price are filled on every chain; `market_cap_source` says whether the value is
 live or taken from the last tracked trade.
 
+## Swaps, transfers and fees
+
+```rust
+use cabalspy::{Chain, MoveCategory, MovementOpts};
+
+let page = client.wallets()
+    .movements(Chain::Solana, "WALLET", MovementOpts {
+        categories: vec![MoveCategory::Swap, MoveCategory::Transfer],
+        ..Default::default()
+    })
+    .await?;
+```
+
+Trades carry `paid_with`, `network_fee`, `tip`, `platform_fee` and `value_without_fees`; they are `None` for older trades.
+
 ## Errors
 
 ```rust
@@ -497,7 +512,8 @@ Not in the crate: the CabalSpy ID endpoints and the websocket streams. For the s
 `client.websocket_url()` with `tokio-tungstenite` and send
 `{"op":"subscribe","stream":"tx","blockchain":"solana","type":"kol"}`. For the deployer stream,
 `DeployerSubscription` and `DeployerStreamMessage` build and parse the messages for you, for the sniper
-stream `SniperSubscription` and `SniperStreamMessage`.
+stream `SniperSubscription` and `SniperStreamMessage`, and for the activity stream (swaps, transfers, liquidity)
+`ActivitySubscription` and `ActivityStreamMessage`.
 
 ## FAQ
 

@@ -167,7 +167,7 @@ pub mod webhooks;
 pub use client::{
     AlmostBondedOpts, Analytics, BestTokensOpts, Bundle, CabalSpy, CabalSpyBuilder, Calls, CallsOpts,
     DeployerActivityOpts, DeployerFeedOpts, DeployerHistoryOpts, DeployerLeaderboardOpts, DeployerTokensOpts,
-    Deployers, FeedOpts, HistoryOpts, LeaderboardOpts, SignalHistoryOpts, Signals, SignalOpts,
+    Deployers, FeedOpts, HistoryOpts, LeaderboardOpts, MovementOpts, SignalHistoryOpts, Signals, SignalOpts,
     System, TokenOpts, Tokens, Transactions, Wallets, BATCH_MAX_ADDRESSES, BATCH_MAX_MINTS, DEFAULT_BASE_URL,
     DEFAULT_WS_URL, DEMO_API_KEY,
 };
@@ -176,6 +176,7 @@ pub use models::{
     ActiveTokensSummary, AnalyticsMode, BestCall, BundleEntry, BundlePosition, BundleResponse, BundleWallet,
     Call, CallPerformance, CallStatsBlock, CallStatsPeriod, CallStatsResponse, CallTier, CallToken,
     CallTrigger, CallWallet, Chain, CountResponse, DemoInfo, DemoUpgrade, Envelope, FeedTransaction, HealthResponse, HoldingsAfter, MetaResponse,
+    MoveCategory, Movement, MovementsList,
     Pagination, Period, PeriodStats, ResponseMeta, Signal, SignalMode, SignalTokenBlock,
     SignalWallet, SignalWindow, SignalsResponse, TokenBlock, TokenStats, TokenTrader, TotalHolders,
     TotalHoldings, TraderHoldings, TraderStats, TransactionsList, VolumeResponse, WalletProfile,
@@ -214,7 +215,10 @@ pub use snipers::{
     TokenSniper, TokenSniperSummary, TokenSnipersBatchItem, TokenSnipersBatchResponse, TokenSnipersOpts,
     TokenSnipersResponse, TokenSnipersSort, WalletClassification,
 };
-pub use stream::{DeployerSubscription, DEPLOYER_STREAM_MAX_MINTS, DEPLOYER_STREAM_MAX_WALLETS};
+pub use stream::{
+    ActivityStreamMessage, ActivitySubscription, DeployerSubscription, WalletActivityData, DEPLOYER_STREAM_MAX_MINTS,
+    DEPLOYER_STREAM_MAX_WALLETS,
+};
 pub use webhooks::{
     verify_webhook_signature, DeployerWebhookData, DeployerWebhookEvent, Webhook, WebhookCreate, WebhookDeleted,
     WebhookDelivery, WebhookEvent, WebhookList, WebhookMinTier, WebhookSignatureError, WebhookStatus,

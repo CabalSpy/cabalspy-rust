@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 — 2027-01-01
+
+Swaps, transfers, liquidity moves and trading fees. Nothing is renamed or removed.
+
+New
+
+- `Wallets::movements`, `Tokens::movements` and `Transactions::movements`: swaps, transfers, liquidity and other moves of KOL and smart money wallets
+- `ActivitySubscription` and `ActivityStreamMessage` for the stream `activity`
+- `FeedTransaction` has `category`, `subcategory`, `paid_with`, `paid_amount`, `network_fee`, `tip`, `platform_fee` and `value_without_fees`. They are `None` for older trades
+
 ## 0.8.1 — 2027-01-01
 
 New README and crate description with every data product and current numbers. No code changes.

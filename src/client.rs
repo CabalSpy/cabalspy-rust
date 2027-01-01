@@ -466,6 +466,41 @@ pub struct FeedOpts {
     pub mint: Option<String>,
 }
 
+/// Parameters for the `movements` methods of [`Wallets`], [`Tokens`] and [`Transactions`].
+#[derive(Debug, Clone, Default)]
+pub struct MovementOpts {
+    /// At least one category.
+    pub categories: Vec<MoveCategory>,
+    /// Maximum 200.
+    pub limit: Option<u32>,
+    /// `pagination.next_cursor` of the previous page.
+    pub cursor: Option<String>,
+    /// [`Transactions::movements`] only: restrict to one token.
+    pub mint: Option<String>,
+    /// [`Transactions::movements`] only: the last N seconds, up to 60 minutes.
+    pub seconds: Option<u64>,
+    /// [`Transactions::movements`] only: the last N minutes, up to 60.
+    pub minutes: Option<u64>,
+}
+
+/// The query of a `movements` call. Whale wallets have no movements.
+fn movement_query(chain: Chain, wallet_type: Option<WalletType>, opts: &MovementOpts) -> Result<Query> {
+    if opts.categories.is_empty() {
+        return Err(Error::InvalidRequest { message: "categories must not be empty".to_string() });
+    }
+    if wallet_type == Some(WalletType::Whale) {
+        return Err(Error::InvalidRequest { message: "movements exist for kol and smart wallets only".to_string() });
+    }
+    let categories: Vec<&str> = opts.categories.iter().map(|c| c.as_str()).collect();
+    let mut query = Query::new();
+    push(&mut query, "blockchain", chain);
+    push_opt(&mut query, "type", wallet_type);
+    push(&mut query, "category", categories.join(","));
+    push_opt(&mut query, "limit", opts.limit);
+    push_opt(&mut query, "cursor", opts.cursor.clone());
+    Ok(query)
+}
+
 /// Optional parameters for [`Signals::list`].
 ///
 /// Setting any of the gated filters switches the server into gated mode, which
@@ -863,6 +898,14 @@ impl Wallets<'_> {
         self.client.get("/wallets/history", query).await
     }
 
+    /// `GET /v1/wallets/history` with `category`: swaps, transfers, liquidity and other
+    /// moves of one wallet instead of its trades.
+    pub async fn movements(&self, chain: Chain, address: &str, opts: MovementOpts) -> Result<Envelope<MovementsList>> {
+        let mut query = movement_query(chain, None, &opts)?;
+        push(&mut query, "address", address);
+        self.client.get("/wallets/history", query).await
+    }
+
     /// `GET /v1/wallets/lookup` — searches an address across all chains and types.
     ///
     /// Takes no chain argument by design. For EVM chains the same address can be
@@ -1038,6 +1081,20 @@ impl Tokens<'_> {
         self.client.get("/tokens/transactions", query).await
     }
 
+    /// `GET /v1/tokens/transactions` with `category`: moves of one token instead of trades.
+    /// `None` as wallet type covers kol and smart.
+    pub async fn movements(
+        &self,
+        chain: Chain,
+        mint: &str,
+        wallet_type: Option<WalletType>,
+        opts: MovementOpts,
+    ) -> Result<Envelope<MovementsList>> {
+        let mut query = movement_query(chain, wallet_type, &opts)?;
+        push(&mut query, "mint", mint);
+        self.client.get("/tokens/transactions", query).await
+    }
+
     /// `GET /v1/tokens/holders` with paging: see [`TokenOpts`] (`since` is ignored).
     pub async fn holders_with(
         &self,
@@ -1198,6 +1255,22 @@ impl Transactions<'_> {
         push(&mut query, "type", wallet_type);
         opts.apply(&mut query);
         self.client.get("/transactions/timerange", query).await
+    }
+
+    /// `GET /v1/transactions/latest`, or `/timerange` when `seconds` or `minutes` is set, with
+    /// `category`: moves of all kol or smart wallets of a chain instead of trades.
+    pub async fn movements(
+        &self,
+        chain: Chain,
+        wallet_type: WalletType,
+        opts: MovementOpts,
+    ) -> Result<Envelope<MovementsList>> {
+        let mut query = movement_query(chain, Some(wallet_type), &opts)?;
+        push_opt(&mut query, "mint", opts.mint);
+        let window = opts.seconds.is_some() || opts.minutes.is_some();
+        push_opt(&mut query, "seconds", opts.seconds);
+        push_opt(&mut query, "minutes", opts.minutes);
+        self.client.get(if window { "/transactions/timerange" } else { "/transactions/latest" }, query).await
     }
 
     /// `GET /v1/transactions/count` — trade count and unique wallets, up to 24 hours.
@@ -1772,6 +1845,28 @@ mod tests {
                 "GET /v1/deployers/leaderboard?blockchain=solana&cursor=c1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn movements_send_the_category() {
+        const MOVES: &str = r#"{"success":true,"data":{"blockchain":"solana","category":["swap"],"currency":"SOL","count":1,
+            "movements":[{"tx_signature":"S","category":"swap","subcategory":"token_token","mint":"A","from_mint":"B","from_amount":2.5,"value":null}]},
+            "pagination":{"limit":5,"total":null,"has_more":true,"next_cursor":"N"}}"#;
+        let (client, server) = mock(vec![(200, MOVES); 4]).await;
+        let opts = MovementOpts { categories: vec![MoveCategory::Swap, MoveCategory::Transfer], limit: Some(5), ..Default::default() };
+        let page = client.wallets().movements(Chain::Solana, "W", opts.clone()).await.unwrap();
+        assert_eq!(page.data.movements[0].category, Some(MoveCategory::Swap));
+        assert_eq!(page.data.movements[0].from_amount, Some(2.5));
+        assert_eq!(page.pagination.unwrap().next_cursor.as_deref(), Some("N"));
+        client.tokens().movements(Chain::Bnb, "M", None, opts.clone()).await.unwrap();
+        client.transactions().movements(Chain::Base, WalletType::Smart, opts.clone()).await.unwrap();
+        client.transactions().movements(Chain::Eth, WalletType::Kol, MovementOpts { minutes: Some(5), ..opts.clone() }).await.unwrap();
+        assert!(client.transactions().movements(Chain::Solana, WalletType::Whale, opts).await.is_err());
+        assert!(client.wallets().movements(Chain::Solana, "W", MovementOpts::default()).await.is_err());
+        let seen = format!("{:?}", server.await.unwrap());
+        for part in ["/v1/wallets/history?", "/v1/tokens/transactions?", "/v1/transactions/latest?", "/v1/transactions/timerange?", "category=swap%2Ctransfer", "minutes=5"] {
+            assert!(seen.contains(part), "{part} missing in {seen}");
+        }
     }
 
     #[tokio::test]

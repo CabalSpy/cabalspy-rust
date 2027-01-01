@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::client::{check_deployer_chain, check_min_tier};
 use crate::error::{Error, Result};
-use crate::models::{Chain, DeployerEvent, DeployerTier};
+use crate::models::{Chain, DeployerEvent, DeployerTier, MoveCategory, Movement, WalletProfile, WalletType};
 
 /// Most deployer wallets one subscription can watch.
 pub const DEPLOYER_STREAM_MAX_WALLETS: usize = 500;
@@ -126,9 +126,112 @@ impl DeployerSubscription {
     }
 }
 
+/// A subscription to the activity stream: swaps, transfers, liquidity and other moves of
+/// kol or smart wallets. Each event costs 1 credit. [`MoveCategory::Other`] and incoming
+/// transfers contain a lot of unwanted tokens, so pick the category you need.
+///
+/// ```
+/// use cabalspy::{ActivitySubscription, Chain, MoveCategory, WalletType};
+///
+/// let sub = ActivitySubscription::new(Chain::Solana, WalletType::Kol, Some(MoveCategory::Swap));
+/// assert_eq!(sub.subscribe_message().unwrap()["category"], "swap");
+/// ```
+#[derive(Debug, Clone)]
+pub struct ActivitySubscription {
+    pub chain: Chain,
+    /// Kol or Smart.
+    pub wallet_type: WalletType,
+    /// `None` for every category.
+    pub category: Option<MoveCategory>,
+    /// `None` for every token.
+    pub token: Option<String>,
+}
+
+impl ActivitySubscription {
+    pub fn new(chain: Chain, wallet_type: WalletType, category: Option<MoveCategory>) -> Self {
+        Self { chain, wallet_type, category, token: None }
+    }
+
+    fn message(&self, op: &str) -> Value {
+        json!({
+            "op": op,
+            "stream": "activity",
+            "blockchain": self.chain.as_str(),
+            "type": self.wallet_type.as_str(),
+            "category": self.category.map_or("*", |c| c.as_str()),
+            "token": self.token.as_deref().unwrap_or("*"),
+        })
+    }
+
+    /// The `subscribe` frame. Fails for whale wallets, which have no activity.
+    pub fn subscribe_message(&self) -> Result<Value> {
+        if self.wallet_type == WalletType::Whale {
+            return Err(Error::InvalidRequest {
+                message: "the activity stream has kol and smart wallets only".to_string(),
+            });
+        }
+        Ok(self.message("subscribe"))
+    }
+
+    /// The `unsubscribe` frame.
+    pub fn unsubscribe_message(&self) -> Value {
+        self.message("unsubscribe")
+    }
+}
+
+/// The `data` of a `wallet_activity` event.
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct WalletActivityData {
+    #[serde(default)]
+    pub wallet: Option<String>,
+    #[serde(default)]
+    pub profile: WalletProfile,
+    /// `tx_signature` holds the signature; `slot` is in `extra`.
+    #[serde(default)]
+    pub activity: Movement,
+}
+
+/// A `wallet_activity` event of the activity stream.
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct ActivityStreamMessage {
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub event: Option<String>,
+    #[serde(default)]
+    pub data: WalletActivityData,
+}
+
+impl ActivityStreamMessage {
+    /// Parses one text frame. `None` unless it is a `wallet_activity` event.
+    pub fn parse(text: &str) -> Option<Self> {
+        let msg: Self = serde_json::from_str(text).ok()?;
+        (msg.event.as_deref() == Some("wallet_activity")).then_some(msg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_is_built_and_parsed() {
+        let mut sub = ActivitySubscription::new(Chain::Bnb, WalletType::Smart, None);
+        assert_eq!(
+            sub.subscribe_message().unwrap(),
+            json!({ "op": "subscribe", "stream": "activity", "blockchain": "bnb", "type": "smart", "category": "*", "token": "*" })
+        );
+        sub.wallet_type = WalletType::Whale;
+        assert!(sub.subscribe_message().is_err());
+        let msg = ActivityStreamMessage::parse(
+            r#"{"success":true,"channel":"activity.bnb.smart.swap","event":"wallet_activity","data":{"wallet":"W","profile":{"name":"N"},
+                "activity":{"signature":"S","slot":1,"category":"swap","subcategory":"token_token","mint":"A","token_amount":3.5,"value":null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(msg.data.activity.tx_signature.as_deref(), Some("S"));
+        assert_eq!(msg.data.activity.category, Some(MoveCategory::Swap));
+        assert!(ActivityStreamMessage::parse(r#"{"type":"subscribed","stream":"activity"}"#).is_none());
+    }
 
     #[test]
     fn everything_on_every_chain_is_a_bare_subscribe() {

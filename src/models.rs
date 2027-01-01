@@ -849,6 +849,25 @@ pub struct FeedTransaction {
     pub price_per_token: Option<f64>,
     #[serde(default)]
     pub price_per_token_usd: Option<f64>,
+    /// `trade`. This and the next seven fields are `None` for trades recorded before they were introduced.
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub subcategory: Option<String>,
+    /// What was paid with or paid out: SOL, USDC, a token address, or MIXED.
+    #[serde(default)]
+    pub paid_with: Option<String>,
+    #[serde(default)]
+    pub paid_amount: Option<f64>,
+    /// Fees are in native currency.
+    #[serde(default)]
+    pub network_fee: Option<f64>,
+    #[serde(default)]
+    pub tip: Option<f64>,
+    #[serde(default)]
+    pub platform_fee: Option<f64>,
+    #[serde(default)]
+    pub value_without_fees: Option<f64>,
     /// `"YYYY-MM-DD HH:MM:SS"`, UTC without a marker.
     #[serde(default)]
     pub created_at: Option<String>,
@@ -856,6 +875,107 @@ pub struct FeedTransaction {
     pub profile: WalletProfile,
     #[serde(default)]
     pub holdings_after: HoldingsAfter,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// A kind of wallet move that is not a trade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveCategory {
+    /// One token for another, a stablecoin for the native coin, wrapping.
+    Swap,
+    /// Coins or tokens received from or sent to another address.
+    Transfer,
+    /// Liquidity added to or taken from a pool.
+    Liquidity,
+    /// Claims, burns, NFTs, airdrops, contract calls. Contains a lot of unwanted tokens.
+    Other,
+}
+
+impl MoveCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MoveCategory::Swap => "swap",
+            MoveCategory::Transfer => "transfer",
+            MoveCategory::Liquidity => "liquidity",
+            MoveCategory::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for MoveCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One swap, transfer, liquidity move or other move of a tracked wallet.
+///
+/// For a swap `mint` is the token received and `from_mint` the one given away. For a
+/// transfer `counterparty` is the other address. `mint` is `None` for the native coin.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Movement {
+    /// The stream calls this field `signature`.
+    #[serde(default, alias = "signature")]
+    pub tx_signature: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub category: Option<MoveCategory>,
+    #[serde(default)]
+    pub subcategory: Option<String>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub mint: Option<String>,
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    #[serde(default)]
+    pub token_amount: Option<f64>,
+    #[serde(default)]
+    pub from_mint: Option<String>,
+    #[serde(default)]
+    pub from_amount: Option<f64>,
+    #[serde(default)]
+    pub counterparty: Option<String>,
+    #[serde(default)]
+    pub value: Option<f64>,
+    #[serde(default)]
+    pub value_usd: Option<f64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub paid_with: Option<String>,
+    #[serde(default)]
+    pub paid_amount: Option<f64>,
+    #[serde(default)]
+    pub network_fee: Option<f64>,
+    #[serde(default)]
+    pub tip: Option<f64>,
+    #[serde(default)]
+    pub platform_fee: Option<f64>,
+    #[serde(default)]
+    pub value_without_fees: Option<f64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub profile: WalletProfile,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Answer of the `movements` methods, newest first.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MovementsList {
+    #[serde(default)]
+    pub blockchain: Option<Chain>,
+    #[serde(default)]
+    pub category: Vec<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub count: Option<i64>,
+    #[serde(default)]
+    pub movements: Vec<Movement>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
