@@ -1,22 +1,41 @@
-# CabalSpy Rust SDK: KOL, smart money, token deployer and sniper tracking API
+# CabalSpy Rust SDK: KOL, Smart Money, Deployer, Sniper & Insider API
 
-Official Rust client for the **CabalSpy API**: a realtime multichain data layer for 6,000+ labeled wallets, covering **Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium**.
+**The official Rust SDK for [CabalSpy](https://www.cabalspy.xyz/), the labeled wallet API.** See who is behind a trade: KOLs, smart money, whales, token deployers (devs), snipers and insiders, in real time on **Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium**.
 
-Track what Key Opinion Leaders, smart money wallets and whales are actually buying — with PnL, holder data, cluster signals, bundle detection and our curated calls — and check the token deployer behind any launch: tier, bond rate, dev sells and creator fees.
-
-Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees.
-
-Follow the snipers that buy a token within 3 seconds of its first trade: their speed, PnL, holdings and every exit.
-
-The crate wraps the REST API and the webhooks. It does **not** open websocket streams, see [Status](#status).
-
-**What you can build with it:** copy-trading bots, dev checkers and new-launch snipers, KOL leaderboards, memecoin alert systems, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
-
-```toml
-[dependencies]
-cabalspy = { git = "https://github.com/CabalSpy/cabalspy-rust" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```bash
+cargo add cabalspy
+cargo add tokio --features macros,rt-multi-thread
 ```
+
+Async client for 40+ REST endpoints, plus webhooks. It does not open WebSocket streams itself, see [Status](#status). Free plan, no credit card. [Website](https://www.cabalspy.xyz/) · [Docs](https://docs.cabalspy.xyz/) · [Free API key](https://apidashboard.cabalspy.xyz/register) · [Pricing](https://www.cabalspy.xyz/pricing/)
+
+## What you get
+
+| Data | What you get | Chains |
+|---|---|---|
+| **[KOL API](https://www.cabalspy.xyz/kol-api/)** | 3,400+ KOL wallets with name, picture and X profile: live trades, holdings, PnL, win rate, leaderboards | all 6 |
+| **[Smart Money API](https://www.cabalspy.xyz/smart-money-api/)** | 3,200+ smart money wallets, picked by their on-chain track record, with the same data | all 6 |
+| **Whale wallets** | 25+ whales with trades, holdings and PnL | Solana |
+| **[Token Deployer API](https://www.cabalspy.xyz/deployer-api/)** | The dev behind any token: 546,000+ deployer wallets and 3.3M+ launches with tier, bond rate, rug ratio, linked wallets, dev sells and almost bonded tokens | all except Elysium |
+| **[Sniper API](https://www.cabalspy.xyz/sniper-api/)** | 37,000+ sniper wallets that buy within 3 seconds of a token's first trade: PnL, win rate, entry speed, hold time, and the first buyers of any token | all except Elysium |
+| **[Insider API](https://www.cabalspy.xyz/insider-api/)** | How many insiders hold a token and how much of the supply they own | all 6 (supply share: not Elysium) |
+| **Token data** | Holders, trades, buy pressure, price and market cap of any token that tracked wallets trade | all 6 |
+| **[Signals](https://www.cabalspy.xyz/use-cases/kol-signals/)** | Cluster buys, entries and exits of KOL and smart money wallets | all 6 |
+| **[Bundle detection](https://www.cabalspy.xyz/use-cases/kol-bundle-detection/)** | KOLs that buy together with hidden side wallets | Solana |
+| **[Crypto Calls API](https://www.cabalspy.xyz/calls-api/)** | Curated token calls with measured 24-hour performance | Solana, BNB Chain, Ethereum, Robinhood Chain |
+| **Webhooks** | Signed calls for launches, bonds, rugs and the trades of a sniper wallet | all except Elysium |
+
+Tier and bond rate exist on Solana, BNB Chain and Robinhood Chain, almost bonded tokens too. Snipers are tracked since December 29, 2026.
+
+## What you can build
+
+- **[Copy trading bots](https://www.cabalspy.xyz/use-cases/kol-signals/)** that react when several KOL or smart money wallets buy the same token
+- **[Dev checks](https://www.cabalspy.xyz/use-cases/dev-check/)** and **[sniper checks](https://www.cabalspy.xyz/use-cases/sniper-check/)** for token pages: who launched it, who sniped it, who still holds
+- **[Launch and rug alerts](https://www.cabalspy.xyz/use-cases/launch-alerts/)** for Telegram, Discord or your own app
+- **[Wallet trackers](https://www.cabalspy.xyz/use-cases/kol-wallet-tracking/)** and **[leaderboards](https://www.cabalspy.xyz/use-cases/kol-leaderboard/)** with PnL and win rate
+- **[Holder tables](https://www.cabalspy.xyz/use-cases/kol-holders-table/)** and **[chart markers](https://www.cabalspy.xyz/use-cases/kol-chart-events/)** for trading terminals
+
+CabalSpy data runs in production at Axiom, Genius Terminal, Trojan and o1.exchange.
 
 ## Quick start
 

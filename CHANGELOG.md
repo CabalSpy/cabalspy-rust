@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1 — 2027-01-01
+
+New README and crate description with every data product and current numbers. No code changes.
+
 ## 0.8.0 — 2027-01-01
 
 The Sniper API: wallets whose first buy of a token lands within 3 seconds of its first trade, on Solana,
